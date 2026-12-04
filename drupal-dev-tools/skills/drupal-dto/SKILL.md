@@ -148,7 +148,32 @@ final readonly class SearchResult {
 A type check does not make content safe. Check the URL scheme (`UrlHelper`) before linking to it and let Twig escape text. Entity and Form API validation stay where they are.
 
 ## Use from services
-The service takes and returns DTOs; its dependencies are injected into the service, never into the DTO.
+The service takes and returns DTOs; its dependencies are injected into the service, never into the DTO. The backend is the module's own interface, here next to the service:
+
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\my_module\Service;
+
+/**
+ * Queries the search index.
+ */
+interface SearchBackendInterface {
+
+  /**
+   * Returns the decoded result rows, untrusted.
+   *
+   * @return array<mixed>
+   *   The rows as the backend sent them.
+   */
+  public function query(string $query, int $limit): array;
+
+}
+```
+
+Decide what one bad item does to the whole response. For a result list, skip and log it, so one malformed row does not turn 19 good results into an error page. Where a partial result would be wrong (a payment, an import), let the exception through, declare it with `@throws` and handle it in the caller.
 
 ```php
 <?php
@@ -159,6 +184,7 @@ namespace Drupal\my_module\Service;
 
 use Drupal\my_module\Dto\SearchRequest;
 use Drupal\my_module\Dto\SearchResult;
+use Psr\Log\LoggerInterface;
 
 /**
  * Provides search.
@@ -170,31 +196,47 @@ final class SearchService {
    */
   public function __construct(
     private readonly SearchBackendInterface $backend,
+    private readonly LoggerInterface $logger,
   ) {}
 
   /**
-   * Searches for content.
+   * Searches for content, skipping malformed rows.
    *
    * @return \Drupal\my_module\Dto\SearchResult[]
    *   The search results.
    */
   public function search(SearchRequest $request): array {
-    $rows = $this->backend->query($request->query, $request->limit);
+    $results = [];
 
-    return array_map(SearchResult::fromArray(...), $rows);
+    foreach ($this->backend->query($request->query, $request->limit) as $row) {
+      // A non-array row would raise a TypeError, not UnexpectedValueException.
+      if (!is_array($row)) {
+        $this->logger->warning('Skipped a search row that is not an array.');
+        continue;
+      }
+
+      try {
+        $results[] = SearchResult::fromArray($row);
+      }
+      catch (\UnexpectedValueException $e) {
+        $this->logger->warning('Skipped a malformed search row: @message', ['@message' => $e->getMessage()]);
+      }
+    }
+
+    return $results;
   }
 
 }
 ```
 
-`SearchBackendInterface::query()` returns the decoded rows (`array<array<mixed>>`). Add a collection class only when it has behavior of its own.
+Add a collection class only when it has behavior of its own.
 
 ## Drupal boundaries
 - **Render:** convert to a render array in the controller, block or formatter. Do not hand a DTO to the renderer.
 - **Cacheability:** a DTO carries none. Keep tags, contexts and max-age from the source (`CacheableMetadata`) and apply them to the response or render array.
 - **Entities:** convert only at a real boundary (public API, integration payload).
 - **API output:** write the normalization explicitly. Public properties are not an API contract, and not every one should leave the site.
-- **Stored DTOs:** a DTO put into a queue, cache, tempstore or state is serialized with its class shape. After a deploy that renames, adds or retypes a property, old records can unserialize into broken objects. Store a plain array with an explicit mapping, or drain/invalidate the storage in an update hook.
+- **Stored DTOs:** a DTO put into a queue, cache, tempstore or state is serialized with its class shape. After a deploy that renames, adds or retypes a property, old records can unserialize into broken objects. Store a plain array with an explicit mapping, or drain/invalidate the storage in an update hook. `unserialize()` also skips the constructor, so its normalization and checks (`trim()`, the empty query, `MAX_LIMIT`) never run on a stored object: rebuild the DTO from the stored array through its constructor or factory when reading it back, and never unserialize one without `allowed_classes`.
 
 ## Tests
 Unit tests, no kernel. Cover the mapping, the optional values and every rejected input, not only property assignment.
@@ -255,20 +297,53 @@ final class SearchDtoTest extends UnitTestCase {
 
     return [
       'empty' => [[]],
+      'title missing' => [array_diff_key($valid, ['title' => TRUE])],
       'title not a string' => [['title' => 1] + $valid],
+      'url missing' => [array_diff_key($valid, ['url' => TRUE])],
+      'url not a string' => [['url' => ['/drupal']] + $valid],
+      'score missing' => [array_diff_key($valid, ['score' => TRUE])],
       'score as string' => [['score' => '0.5'] + $valid],
       'summary not a string' => [['summary' => []] + $valid],
     ];
   }
 
   /**
-   * Tests request normalization and limits.
+   * Tests request normalization and the accepted limit bounds.
    */
   public function testRequest(): void {
     self::assertSame('drupal', (new SearchRequest('  drupal  '))->query);
+    self::assertSame(1, (new SearchRequest('drupal', 1))->limit);
+    self::assertSame(SearchRequest::MAX_LIMIT, (new SearchRequest('drupal', SearchRequest::MAX_LIMIT))->limit);
+  }
 
+  /**
+   * Tests that invalid requests are rejected.
+   *
+   * @param string $query
+   *   The query.
+   * @param int $limit
+   *   The limit.
+   */
+  #[DataProvider('invalidRequests')]
+  public function testRequestRejects(string $query, int $limit): void {
     $this->expectException(\InvalidArgumentException::class);
-    new SearchRequest('drupal', SearchRequest::MAX_LIMIT + 1);
+    new SearchRequest($query, $limit);
+  }
+
+  /**
+   * Provides invalid requests.
+   *
+   * @return array<string, array{string, int}>
+   *   The cases.
+   */
+  public static function invalidRequests(): array {
+    return [
+      'empty query' => ['', 10],
+      'whitespace query' => ['   ', 10],
+      'limit zero' => ['drupal', 0],
+      'limit negative' => ['drupal', -1],
+      'limit over maximum' => ['drupal', SearchRequest::MAX_LIMIT + 1],
+    ];
   }
 
 }
@@ -277,10 +352,10 @@ final class SearchDtoTest extends UnitTestCase {
 Drupal 10 runs PHPUnit 9, which reads only annotations: use `@group` and `@dataProvider` there. For code that runs on both, keep annotations and attributes together.
 
 ## Verify
-Run in the project's container (DDEV or Docker Compose), with the project's own configuration where it has one:
+Run in the project's container, with the project's own configuration (`phpcs.xml`, `phpstan.neon`, `phpunit.xml`) where it has one. With DDEV, prefix each command with `ddev exec`; with Docker Compose, with `docker compose exec <php-service>`. Take the docroot from `composer.json` (`extra.drupal-scaffold.locations.web-root`): `web/` below, often `docroot/` elsewhere.
 
 ```bash
-vendor/bin/phpcs --standard=Drupal,DrupalPractice path/to/my_module
-vendor/bin/phpstan analyse path/to/my_module
-vendor/bin/phpunit -c web/core path/to/my_module/tests/src/Unit
+ddev exec vendor/bin/phpcs --standard=Drupal,DrupalPractice path/to/my_module
+ddev exec vendor/bin/phpstan analyse path/to/my_module
+ddev exec vendor/bin/phpunit -c web/core path/to/my_module/tests/src/Unit
 ```
