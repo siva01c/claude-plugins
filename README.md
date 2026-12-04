@@ -10,7 +10,7 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 
 | Plugin | Version | Contents |
 |---|---|---|
-| [drupal-dev-tools](drupal-dev-tools/) | 4.1.0 | `/drupal-dev-tools:drupal` audit command, skills: module development, security review |
+| [drupal-dev-tools](drupal-dev-tools/) | 4.2.0 | `/drupal-dev-tools:drupal` audit command, skills: module development, DTO design, security review |
 | [ddev-tools](ddev-tools/) | 1.0.0 | `drupal-ddev` agent, skill: DDEV operations for Drupal projects |
 | [git-tools](git-tools/) | 1.0.0 | Skill: git worktrees for parallel, conflict-free work |
 | [security-tools](security-tools/) | 1.1.1 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
@@ -24,7 +24,7 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 Comprehensive Drupal 11 toolkit:
 
 - **Slash command `/drupal-dev-tools:drupal`** — full code audit of custom themes and modules: Drupal 11 standards, security (SQL injection, XSS, unsafe input), SOLID/DRY design review, duplication, refactoring recommendations. Starts the security section from a Semgrep scan when `security-tools` is installed and Semgrep can run.
-- **Skills** — `drupal-module-development`, `drupal-security-review`.
+- **Skills** — `drupal-module-development`, `drupal-dto`, `drupal-security-review`.
 
 ### ddev-tools
 
@@ -206,6 +206,7 @@ claude-plugins/
 │   ├── commands/drupal.md
 │   └── skills/
 │       ├── drupal-module-development/SKILL.md
+│       ├── drupal-dto/SKILL.md
 │       └── drupal-security-review/SKILL.md
 ├── ddev-tools/
 │   ├── .claude-plugin/plugin.json
@@ -285,7 +286,11 @@ If you encounter any issues or have questions:
 
 ## Changelog
 
-### 2.3.1 (Latest)
+### 2.4 (Latest)
+
+- **New `drupal-dev-tools:drupal-dto` skill** (drupal-dev-tools 4.2.0): when a DTO is justified, PHP baseline per Drupal core, validation and mapping of external payloads, cacheability, DTOs kept in queues or caches, unit tests.
+
+### 2.3.1
 
 - **Fix `drupal-static-call-in-di-class`** (security-tools 1.1.1): the rule matched nothing, because Semgrep's PHP parser does not match a literal `\Drupal::` pattern; it now binds the class to a metavariable. `semgrep --test` passes for all rules, and a `semgrep-rules` GitHub workflow runs `--validate` and `--test` on every change to the rules.
 
