@@ -21,10 +21,17 @@ this skill is for.
 ## Rules
 
 - **Read the default branch on the remote, not the working tree.** `git fetch origin`, then
-  `git show origin/<branch>:<path>`. A local checkout lags behind and can sit on a feature
-  branch, so it shows versions the project no longer has.
-- **Read-only.** No edits, no `composer update`, no deploy. A server is read only when the user
-  says so; without that, "deployed" in the report comes from release notes and says so.
+  `git worktree add --detach <tmpdir> origin/<branch>` and run **every** tool of this skill
+  (composer, npm, PHPStan, the TODO scan, …) inside that worktree; for single files
+  `git show origin/<branch>:<path>` and for searches `git grep … origin/<branch>` are enough.
+  A local checkout lags behind and can sit on a feature branch, so it shows versions the
+  project no longer has. Remove the worktree at the end (`git worktree remove <tmpdir>`).
+  Tools that read a running site (`drush`, `upgrade_status`) see that site, not the branch:
+  say which site and which commit it runs, or leave them out.
+- **Read-only.** No edits, no `composer update`, no `drush updb`, `cex` or `cim`, no deploy.
+  Commands below that change something (an update, a config export) belong in the proposed
+  task, never in the audit. A server is read only when the user says so; without that,
+  "deployed" in the report comes from release notes and says so.
 - **A date or version from a web page is a lead until checked.** Prefer the primary source
   (drupal.org release schedule, php.net, nodejs.org, the project's own lifecycle page);
   endoflife.date and blogs are secondary. When sources disagree, report both and mark the date
@@ -41,10 +48,12 @@ this skill is for.
 | Node, Python, Hugo | `Dockerfile`, compose `image:`, CI (`setup-*`, `runs-on`), `package.json` `engines`, `pyproject.toml`, `.nvmrc` |
 | Databases and services | compose `image:` (MariaDB, MySQL, PostgreSQL, Redis, Elasticsearch, …) |
 | Advisories | `composer audit --locked`, `npm audit`, `pip-audit` |
-| Outdated packages | `composer outdated --direct`, `npm outdated`, `pip list --outdated` |
+| Outdated packages | `composer outdated --direct --locked`, `npm ci` then `npm outdated`, for Python a requirements-based check (`pip-audit -r requirements.txt` for advisories, `pip index versions <pkg>` against the pinned version) — not `pip list --outdated`, which lists the container's own packages |
 
 Run these in a throwaway container on the project's own PHP / Node / Python line, not on
-whatever is installed on the host.
+whatever is installed on the host. The container starts with nothing installed: use the
+`--locked` variants, or install from the lock first (`npm ci`, `composer install
+--no-scripts`), otherwise an empty `vendor/` reports nothing outdated.
 
 Classify each component:
 
@@ -53,19 +62,26 @@ Classify each component:
 - **upgrade** — another line is needed (Drupal 11.4 → 11.5, PHP 8.3 → 8.5, Node 20 → 22).
 - **eol** — the line has ended, or ends within 180 days. Always an upgrade task.
 
-Gotchas that cost real time:
+Gotchas that cost real time. They describe what the **proposed task** has to do, not steps
+for the audit. The version facts in them are leads like any other: confirm each against the
+drupal.org release notes or change record before you report it as a finding, and list it under
+*Unverified* when you cannot.
 
-- **Drupal 12 needs PHP ≥ 8.5 and Symfony 8.** Every Drupal 12 migration is also a PHP jump, so
-  the PHP upgrade comes first.
-- **A Drupal minor changes configuration.** 11.5 moved the `text_with_summary` field type into
-  its own module, so a config sync exported on 11.4 fails on import ("the field type is used
-  in…"); `user_login_finalize()` is deprecated in favour of the `LoginFinalizer` service. Diff
-  `drush config:status` after `updb` and export the changed config.
-- **Run `composer update` on the project's PHP line, never with `--ignore-platform-reqs`.** An
-  update on a newer PHP locks packages that do not install on the project's own PHP, and the
-  failure appears only in CI (`doctrine/instantiator` 2.2 requires PHP ^8.4).
-- **`^11.0` lets composer jump a whole minor.** To take only a security fix, pin the minor:
-  `composer update "drupal/core*" --with drupal/core:11.4.15 --with drupal/core-recommended:11.4.15 -W`.
+- **Drupal 12 is expected to need PHP ≥ 8.5 and Symfony 8** (check the Drupal 12 release notes
+  and system requirements). If so, every Drupal 12 migration is also a PHP jump, and the PHP
+  upgrade comes first.
+- **A Drupal minor changes configuration.** For example, 11.5 is reported to move the
+  `text_with_summary` field type into its own module, so a config sync exported on 11.4 fails on
+  import ("the field type is used in…"), and `user_login_finalize()` to be deprecated in favour
+  of the `LoginFinalizer` service (check the change records). The upgrade task must include
+  running `updb`, diffing `drush config:status` and exporting the changed config.
+- **The update task runs `composer update` on the project's PHP line, never with
+  `--ignore-platform-reqs`.** An update on a newer PHP locks packages that do not install on the
+  project's own PHP, and the failure appears only in CI (`doctrine/instantiator` 2.2 requires
+  PHP ^8.4).
+- **`^11.0` lets composer jump a whole minor.** A task that should take only a security fix
+  must pin the minor, e.g. `composer update "drupal/core*" --with drupal/core:11.4.15 --with
+  drupal/core-recommended:11.4.15 -W` — put that in the task, do not run it.
 - **A project whose application directory is in `.gitignore`** has no lock anyone can verify on
   the remote. That is debt in itself.
 - **Floating image tags** (`latest`, a bare `nginx`) make an update an accident and a rollback
@@ -79,8 +95,8 @@ Use signals that already exist before running anything heavy: open issues, CI hi
 | Look for | How |
 |---|---|
 | Deprecations | PHPStan with deprecation rules, `upgrade_status`, static `\Drupal::` calls in classes that should use injection, the deprecations named in the next version's release notes |
-| TODO / FIXME / HACK / XXX | `grep -rn` on tracked code; count and oldest, not every line |
-| Skipped or disabled tests | `markTestSkipped`, `@group skip`, `xit`, `.skip(`, `pytest.mark.skip`; a test directory with nothing in it |
+| TODO / FIXME / HACK / XXX | `git grep -nE '\b(TODO\|FIXME\|HACK\|XXX)\b' origin/<branch>`; count and oldest (`git blame`), not every line |
+| Skipped or disabled tests | in test directories only: `markTestSkipped`, `@group skip`, `\bxit\(`, `\b(it\|describe\|test)\.skip\(`, `pytest.mark.skip`; a test directory with nothing in it |
 | Bypassed checks | PHPStan baseline size, `phpcs:ignore`, `@phpstan-ignore`, `continue-on-error`, `--no-verify` or hook-exclusion variables in scripts and docs |
 | CI that does not test | `paths:` filters that miss what changes (a PHP test job that ignores `composer.lock` never tests a dependency update), no test job, tests that do not run on pull requests |
 | Config drift | `drush config:status` "Different" items against the sync directory |
@@ -93,8 +109,8 @@ Use signals that already exist before running anything heavy: open issues, CI hi
 
 Every finding has a **topic** (short and stable), a **kind** (`update`, `upgrade`, `code`,
 `process`), **evidence** (file:line, the command and the output that proves it), **impact**
-(what breaks or what it costs), **priority**, **effort** (S ≤ half a day, M ≤ two days, L more)
-and the **proposed action**.
+(what breaks or what it costs), **priority**, **effort** and the **proposed action**. Effort: S ≤ half a day, M ≤ two days, L ≤ a week, XL more than a
+week.
 
 | Priority | When |
 |---|---|
@@ -104,22 +120,27 @@ and the **proposed action**.
 | Low | no deadline; cleanup |
 
 Give each task a **stable key** — `debt:<project>:<topic>`, for an upgrade
-`debt:<project>:<component>:<target line>` — with no line number and no date. Put it at the end
-of the issue title, so a later run finds the existing issue instead of filing it again.
+`debt:<project>:<component>-upgrade` — with no line number, no date and no target version (the
+target goes in the title and description, so the key survives a new release). Put the key at
+the end of the issue title, so a later run finds the existing issue instead of filing it again.
 
 ## 4. Do not duplicate
 
-Search the open issues by that key and by keywords (the component, the version, "Drupal 12")
-before proposing a task. A finding that already has an issue is **linked, not repeated**: name
-the issue, and say if it is stale or its scope is wrong.
+Search **open and closed** issues by that key and by keywords (the component, the version,
+"Drupal 12") before proposing a task. For an upgrade, an open issue for the same component
+counts whatever target version it names (an older key may still carry one, e.g.
+`…:drupal-core:11.5`). A finding that already has an open issue is **linked, not repeated**:
+name the issue, and say if it is stale or its scope (or target) is wrong. One closed as
+won't-fix or rejected is not proposed again: mention it under the finding with its link, and
+propose it only when the evidence has changed since, saying what changed.
 
 ## 5. Shape the tasks
 
 - A **task** is one change a worker can finish and review: one image, one tool version, one CI
   fix.
 - A **story with subtasks** when it changes a framework or runtime line (Drupal minor or
-  major, PHP, Node, Python), a database engine, touches two or more projects, or is bigger than
-  L. A story that spans projects is a parent with a link to each project's own story.
+  major, PHP, Node, Python), a database engine, touches two or more projects, or is effort L
+  or XL. A story that spans projects is a parent with a link to each project's own story.
 - Subtask templates, in order (each one blocks the next):
   - **Drupal minor:** contrib and custom module compatibility (`upgrade_status`) → composer
     update on the project's PHP line → configuration changes (`config:status` against sync) →
@@ -129,7 +150,7 @@ the issue, and say if it is stale or its scope is wrong.
   - **PHP minor:** image and `require.php`, extensions, CI matrix, test every project.
   - **Node / Python:** image, CI `setup-*`, lockfile, tests.
   - **Database:** dump and restore, migration test, deployment plan.
-- Order the stories: what unblocks the others goes first (PHP 8.5 before Drupal 12).
+- Order the stories: what unblocks the others goes first (the PHP line before a Drupal major that requires it, once that requirement is confirmed).
 
 ## 6. Output
 
