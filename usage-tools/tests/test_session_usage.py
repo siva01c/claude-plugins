@@ -201,6 +201,46 @@ class StopTest(RecordCase):
         self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000")
         self.assertEqual(len(self.ledger()), 3)
 
+    def test_a_failed_session_end_is_recorded_by_the_next_sweep(self):
+        with mock.patch.object(su, "record", side_effect=OSError("disk full")):
+            self.hook("SessionEnd")
+        self.assertEqual(self.ledger(), [])
+        self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000")
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_a_message_read_mid_write_gets_the_rest_recorded_later(self):
+        self.append("m2", output_tokens=5)
+        self.hook("SessionEnd")
+        self.append("m2", output_tokens=45)  # the same message, finished
+        self.hook("SessionEnd")
+        lines = [line for line in self.ledger() if line["agent"] == "main"]
+        self.assertEqual(sum(line["output_tokens"] for line in lines), 10 + 45)
+        self.hook("SessionEnd")
+        self.assertEqual(len([line for line in self.ledger() if line["agent"] == "main"]), len(lines))
+
+    def test_messages_older_than_the_seen_ttl_are_not_recorded_again(self):
+        old = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - su.SEEN_TTL_S - 86400))
+        with open(self.transcript, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "assistant", "timestamp": old, "message": {
+                "id": "old", "model": "claude-opus-5-5", "usage": {"output_tokens": 999}}}) + "\n")
+        self.hook("SessionEnd")
+        self.assertNotIn(999, [line["output_tokens"] for line in self.ledger()])
+
+    def test_sweep_deletes_stale_stamps(self):
+        self.hook("Stop")
+        stamp = su.stamp_path(SESSION)
+        stale = time.time() - su.STAMP_MAX_AGE_S - 60
+        os.utime(stamp, (stale, stale))
+        su.sweep()
+        self.assertFalse(stamp.exists())
+
+    def test_sweep_stops_at_its_time_budget(self):
+        self.hook("Stop")
+        self.append("m2", output_tokens=11)
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        su.sweep(budget_s=0)
+        self.assertEqual(len(self.ledger()), 2)
+
 
 class LokiTest(RecordCase):
     def setUp(self):

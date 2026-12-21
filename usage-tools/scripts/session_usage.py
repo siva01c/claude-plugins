@@ -12,9 +12,10 @@ model-prices.json (list prices: on a subscription it is a yardstick, not an invo
 
 `hook` appends one JSON line per agent and model to the ledger (ledger.jsonl in the state
 directory) and, when CLAUDE_USAGE_LOKI_URL is set, pushes the same lines to Loki first. Only
-messages not recorded before are written: the ids of recorded messages are kept in seen.json
-(30 days) across sessions, so a resumed or forked session, whose transcript repeats the earlier
-history, and a repeated hook never count twice. Stop records at most every
+usage not recorded before is written: the ids of recorded messages and the usage recorded for
+them are kept in seen.json (30 days) across sessions, so a resumed or forked session, whose
+transcript repeats the earlier history, and a repeated hook never count twice, and a message read
+while it was still being written gets the rest recorded later. Stop records at most every
 CLAUDE_USAGE_INTERVAL_S seconds (default 120); SessionEnd always; SessionStart records the rest of
 sessions that ended without a SessionEnd (a crash). The hook never fails a session: any problem
 exits 0.
@@ -27,7 +28,6 @@ exits 0.
 from __future__ import annotations
 
 import argparse
-import fcntl
 import glob
 import json
 import os
@@ -38,6 +38,13 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:  # POSIX
+    import fcntl
+    msvcrt = None
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 HERE = Path(__file__).resolve().parent
 PRICES_FILE = HERE / "model-prices.json"
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
@@ -47,6 +54,8 @@ LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 DATED_RE = re.compile(r"-\d{8}$")
 SEEN_TTL_S = 30 * 86400
 LOCK_WAIT_S = 3.0
+SWEEP_BUDGET_S = 6.0  # well under the hook's 10 s timeout
+STAMP_MAX_AGE_S = 7 * 86400
 
 
 def config_dir() -> Path:
@@ -87,6 +96,19 @@ def _int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
 
 
+def _epoch(value: object) -> float:
+    """An ISO-8601 transcript timestamp as epoch seconds, 0 when missing or unreadable."""
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
 # --- reading the transcripts --------------------------------------------------------------------
 
 def read_messages(path: Path) -> dict[str, dict]:
@@ -120,8 +142,9 @@ def read_messages(path: Path) -> dict[str, dict]:
             record = {key: _int(usage.get(key)) for key in TOKEN_KEYS}
             record["cache_write_1h_tokens"] = (
                 _int(cache.get("ephemeral_1h_input_tokens")) if isinstance(cache, dict) else 0)
-            seen = messages.setdefault(msg_id, {"model": model, **{k: 0 for k in record}})
+            seen = messages.setdefault(msg_id, {"model": model, "ts": 0.0, **{k: 0 for k in record}})
             seen["model"] = model
+            seen["ts"] = max(seen["ts"], _epoch(entry.get("timestamp")))
             for k, v in record.items():
                 seen[k] = max(seen[k], v)
     return messages
@@ -220,7 +243,7 @@ class locked:
         deadline = time.monotonic() + self.wait
         while True:
             try:
-                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._lock()
                 self.held = True
                 break
             except OSError:
@@ -229,9 +252,23 @@ class locked:
                 time.sleep(0.1)
         return self
 
+    def _lock(self) -> None:
+        if fcntl is not None:
+            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock(self) -> None:
+        if fcntl is not None:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+        else:
+            self.fh.seek(0)
+            msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+
     def __exit__(self, *exc):
         if self.held:
-            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            self._unlock()
         self.fh.close()
 
 
@@ -266,12 +303,35 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
 
     Call with the lock held. Loki goes first: if it is configured and fails, nothing is written
     and the ids stay unrecorded, so the next hook retries without a duplicate in the ledger.
+
+    seen.json keeps, per message id, the usage already recorded ({"t": when, "u": [ALL_KEYS]}).
+    A message read while it was still being written is recorded again later with only what it
+    grew by. A message older than SEEN_TTL_S is skipped: its id may have expired from seen.json,
+    so a resumed session's copied history would otherwise count twice.
     """
     now = time.time()
     seen_path = state_dir() / "seen.json"
-    seen = {k: v for k, v in _read_json(seen_path).items()
-            if isinstance(v, (int, float)) and now - v < SEEN_TTL_S}
-    new = [m for m in collect(transcript) if m["id"] not in seen]
+    seen = {}
+    for k, v in _read_json(seen_path).items():
+        if isinstance(v, (int, float)) and now - v < SEEN_TTL_S:
+            seen[k] = v  # recorded by an earlier version: whole message, no growth tracked
+        elif (isinstance(v, dict) and isinstance(v.get("t"), (int, float))
+              and now - v["t"] < SEEN_TTL_S and isinstance(v.get("u"), list)
+              and len(v["u"]) == len(ALL_KEYS)):
+            seen[k] = v
+    new, totals = [], {}
+    for m in collect(transcript):
+        if m.get("ts") and now - m["ts"] >= SEEN_TTL_S:
+            continue
+        done = seen.get(m["id"])
+        if isinstance(done, (int, float)):
+            continue
+        done_u = [_int(x) for x in done["u"]] if done else [0] * len(ALL_KEYS)
+        delta = {k: max(m[k] - d, 0) for k, d in zip(ALL_KEYS, done_u)}
+        if not any(delta.values()):
+            continue
+        new.append({**m, **delta})
+        totals[m["id"]] = [max(m[k], d) for k, d in zip(ALL_KEYS, done_u)]
     rows = [r for r in aggregate(new, prices) if r["total_tokens"]]
     if not rows:
         return 0
@@ -283,7 +343,7 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger, "a", encoding="utf-8") as fh:
         fh.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
-    seen.update({m["id"]: now for m in new})
+    seen.update({msg_id: {"t": now, "u": usage} for msg_id, usage in totals.items()})
     _write_json(seen_path, seen)
     return len(lines)
 
@@ -293,41 +353,73 @@ def stamp_path(session_id: str) -> Path:
 
 
 def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
-    """What one hook call does for one session; `event` is SessionEnd, Stop or SessionStart."""
-    stamp = _read_json(stamp_path(session_id))
+    """What one hook call does for one session; `event` is SessionEnd, Stop or SessionStart.
+
+    The stamp keeps two times: `tried`, the last attempt, which throttles Stop (a slow or dead
+    Loki costs one timeout per interval, not one per turn), and `at`, the start of the last
+    recording that succeeded, which tells `sweep` whether anything is left to record.
+    """
+    path = stamp_path(session_id)
+    stamp = _read_json(path)
     interval = float(os.environ.get("CLAUDE_USAGE_INTERVAL_S", "120"))
-    if event == "Stop" and time.time() - float(stamp.get("at", 0)) < interval:
+    last_try = float(stamp.get("tried", stamp.get("at", 0)))
+    if event == "Stop" and time.time() - last_try < interval:
         return
     with locked(wait=LOCK_WAIT_S if event != "Stop" else 0.0) as lock:
         if not lock.held:
             return
-        # The stamp is written before recording: a slow or dead Loki costs one timeout per
-        # interval, not one per turn.
-        _write_json(stamp_path(session_id), {"at": time.time(), "transcript": str(transcript),
-                                             "project": project})
+        started = time.time()
+        stamp = {"at": float(_read_json(path).get("at", 0)), "tried": started,
+                 "transcript": str(transcript), "project": project}
+        _write_json(path, stamp)
         record(transcript, session_id, project, load_prices())
+        _write_json(path, {**stamp, "at": started})
 
 
-def sweep(max_age_s: float = 7 * 86400) -> None:
-    """Record the rest of earlier sessions that ended without a SessionEnd (a crash)."""
+def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S) -> None:
+    """Record the rest of earlier sessions that ended without a SessionEnd (a crash).
+
+    Takes the lock once and stops after `budget_s` seconds, so the hook stays within its timeout;
+    what is left waits for the next SessionStart. Stamps older than `max_age_s` are deleted.
+    """
+    deadline = time.monotonic() + budget_s
     now = time.time()
     if not state_dir().is_dir():
         return
+    todo = []
     for path in sorted(state_dir().glob("*.stamp")):
-        stamp = _read_json(path)
-        transcript = Path(str(stamp.get("transcript") or ""))
-        if now - path.stat().st_mtime > max_age_s or not transcript.is_file():
-            continue
-        if transcript.stat().st_mtime <= float(stamp.get("at", 0)):
-            continue  # nothing written since the last recording
         try:
-            with locked(wait=LOCK_WAIT_S) as lock:
-                if lock.held:
-                    record(transcript, path.name.removesuffix(".stamp"),
-                           str(stamp.get("project") or ""), load_prices())
-                    _write_json(path, {**stamp, "at": time.time()})
-        except Exception as exc:  # noqa: BLE001
+            if now - path.stat().st_mtime > max_age_s:
+                path.unlink()
+                continue
+            stamp = _read_json(path)
+            transcript = Path(str(stamp.get("transcript") or ""))
+            if not transcript.is_file():
+                continue
+            if transcript.stat().st_mtime <= float(stamp.get("at", 0)):
+                continue  # nothing written since the last recording
+            todo.append((path, stamp, transcript))
+        except (OSError, ValueError, TypeError) as exc:
             print(f"usage-tools: sweep {path.name}: {exc}", file=sys.stderr)
+    if not todo:
+        return
+    try:
+        with locked(wait=min(LOCK_WAIT_S, max(deadline - time.monotonic(), 0))) as lock:
+            if not lock.held:
+                return
+            prices = load_prices()
+            for path, stamp, transcript in todo:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    started = time.time()
+                    record(transcript, path.name.removesuffix(".stamp"),
+                           str(stamp.get("project") or ""), prices)
+                    _write_json(path, {**stamp, "at": started})
+                except Exception as exc:  # noqa: BLE001
+                    print(f"usage-tools: sweep {path.name}: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"usage-tools: sweep: {exc}", file=sys.stderr)
 
 
 def hook() -> int:
