@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""Tokens and API-equivalent cost of Claude Code sessions, per agent and subagent.
+
+Claude Code keeps a transcript per session (`<projects>/<dir>/<session>.jsonl`, the main agent)
+and one per subagent (`<session>/subagents/agent-*.jsonl` with a `.meta.json` naming its type).
+Every assistant message carries its `usage`, so tokens are exact; the price is computed from
+model-prices.json (list prices: on a subscription it is a yardstick, not an invoice).
+
+    session_usage.py hook                         SessionStart / Stop / SessionEnd hook (stdin JSON)
+    session_usage.py report [--session ID | --transcript PATH] [--json]
+    session_usage.py summary [--days N] [--json]  totals from the ledger, per day and agent
+
+`hook` appends one JSON line per agent and model to the ledger (ledger.jsonl in the state
+directory) and, when CLAUDE_USAGE_LOKI_URL is set, pushes the same lines to Loki first. Only
+messages not recorded before are written: the ids of recorded messages are kept in seen.json
+(30 days) across sessions, so a resumed or forked session, whose transcript repeats the earlier
+history, and a repeated hook never count twice. Stop records at most every
+CLAUDE_USAGE_INTERVAL_S seconds (default 120); SessionEnd always; SessionStart records the rest of
+sessions that ended without a SessionEnd (a crash). The hook never fails a session: any problem
+exits 0.
+
+  CLAUDE_USAGE_DIR         state directory (default: ${CLAUDE_CONFIG_DIR:-~/.claude}/usage-tools)
+  CLAUDE_USAGE_PRICES      path to your own price file (default: model-prices.json next to this)
+  CLAUDE_USAGE_LOKI_URL    Loki base URL; unset or empty = ledger only
+  CLAUDE_USAGE_INTERVAL_S  seconds between two Stop recordings (default 120)
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import glob
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PRICES_FILE = HERE / "model-prices.json"
+TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+              "cache_creation_input_tokens")
+ALL_KEYS = (*TOKEN_KEYS, "cache_write_1h_tokens")
+LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
+DATED_RE = re.compile(r"-\d{8}$")
+SEEN_TTL_S = 30 * 86400
+LOCK_WAIT_S = 3.0
+
+
+def config_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_USAGE_DIR") or config_dir() / "usage-tools")
+
+
+def load_prices(path: Path | None = None) -> dict:
+    path = path or Path(os.environ.get("CLAUDE_USAGE_PRICES") or PRICES_FILE)
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def price_for(model: str, prices: dict) -> dict | None:
+    models = prices.get("models", {})
+    return models.get(model) or models.get(DATED_RE.sub("", model))
+
+
+def cost_usd(model: str, usage: dict, prices: dict) -> float | None:
+    """API-equivalent cost of one usage dict, or None when the model has no price."""
+    price = price_for(model, prices)
+    if price is None:
+        return None
+    one_hour = usage.get("cache_write_1h_tokens", 0)
+    five_min = max(usage.get("cache_creation_input_tokens", 0) - one_hour, 0)
+    total = (usage.get("input_tokens", 0) * price["input"]
+             + usage.get("output_tokens", 0) * price["output"]
+             + usage.get("cache_read_input_tokens", 0) * price["cache_read"]
+             + five_min * price["input"] * prices.get("cache_write_5m_x", 1.25)
+             + one_hour * price["input"] * prices.get("cache_write_1h_x", 2.0))
+    return total * 1e-6
+
+
+def _int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+# --- reading the transcripts --------------------------------------------------------------------
+
+def read_messages(path: Path) -> dict[str, dict]:
+    """The assistant messages of one transcript: {message id: {model, tokens..., 1h cache}}.
+
+    Claude Code writes an assistant message once per content block, all with the same
+    `message.id`; the largest value of every field per id is the message's real usage.
+    """
+    messages: dict[str, dict] = {}
+    try:
+        fh = open(path, encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    with fh:
+        for line in fh:
+            if '"assistant"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            message = entry.get("message") if isinstance(entry, dict) else None
+            if not isinstance(message, dict) or entry.get("type") != "assistant":
+                continue
+            model, usage = message.get("model"), message.get("usage")
+            msg_id = message.get("id") or entry.get("uuid")
+            if (not isinstance(model, str) or model.startswith("<") or not isinstance(usage, dict)
+                    or not isinstance(msg_id, str)):
+                continue
+            cache = usage.get("cache_creation")
+            record = {key: _int(usage.get(key)) for key in TOKEN_KEYS}
+            record["cache_write_1h_tokens"] = (
+                _int(cache.get("ephemeral_1h_input_tokens")) if isinstance(cache, dict) else 0)
+            seen = messages.setdefault(msg_id, {"model": model, **{k: 0 for k in record}})
+            seen["model"] = model
+            for k, v in record.items():
+                seen[k] = max(seen[k], v)
+    return messages
+
+
+def subagent_files(transcript: Path) -> list[tuple[Path, dict]]:
+    """Each subagent transcript of the session with its meta.json (agentType, ...)."""
+    found = []
+    for path in sorted(glob.glob(str(transcript.with_suffix("") / "subagents" / "agent-*.jsonl"))):
+        meta: dict = {}
+        try:
+            with open(path[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+                meta = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            pass
+        found.append((Path(path), meta))
+    return found
+
+
+def collect(transcript: Path) -> list[dict]:
+    """Every assistant message of the session with the agent that wrote it.
+
+    A message is counted once, whichever file repeats it: the subagent files go first, so a
+    message that a Claude Code version also copied into the main transcript stays the subagent's.
+    """
+    sources = []
+    for path, meta in subagent_files(transcript):
+        agent_type = str(meta.get("agentType") or "unknown")
+        sources.append((f"subagent:{agent_type}", agent_type, path.stem.removeprefix("agent-"), path))
+    sources.append(("main", "main", "", transcript))
+    out, taken = [], set()
+    for agent, agent_type, agent_id, path in sources:
+        for msg_id, message in read_messages(path).items():
+            if msg_id not in taken:
+                taken.add(msg_id)
+                out.append({"id": msg_id, "agent": agent, "agent_type": agent_type,
+                            "agent_id": agent_id, **message})
+    return out
+
+
+def aggregate(messages: list[dict], prices: dict) -> list[dict]:
+    """One row per (agent, model): tokens, total_tokens and cost_usd (None = unpriced model)."""
+    buckets: dict[tuple, dict] = {}
+    for m in messages:
+        key = (m["agent"], m["agent_id"], m["model"])
+        row = buckets.setdefault(key, {"agent": m["agent"], "agent_type": m["agent_type"],
+                                       "agent_id": m["agent_id"], "model": m["model"],
+                                       **{k: 0 for k in ALL_KEYS}})
+        for k in ALL_KEYS:
+            row[k] += m[k]
+    rows = []
+    for key in sorted(buckets, key=lambda k: (k[0] != "main", k)):
+        row = buckets[key]
+        row["total_tokens"] = sum(row[k] for k in TOKEN_KEYS)
+        row["cost_usd"] = cost_usd(row["model"], row, prices)
+        rows.append(row)
+    return rows
+
+
+def session_usage(transcript: Path, prices: dict) -> list[dict]:
+    """The whole session: one row per (agent, model)."""
+    return aggregate(collect(transcript), prices)
+
+
+# --- state: the recorded message ids, a stamp per session, one lock -----------------------------
+
+def _read_json(path: Path) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    tmp.replace(path)
+
+
+class locked:
+    """Exclusive lock for read-state → record → save-state, so two hooks never record the same rows.
+
+    `wait` seconds of patience (0 = give up at once); `held` says whether the lock was obtained.
+    """
+
+    def __init__(self, wait: float = 0.0):
+        self.wait, self.fh, self.held = wait, None, False
+
+    def __enter__(self):
+        state_dir().mkdir(parents=True, exist_ok=True)
+        self.fh = open(state_dir() / "lock", "a+")
+        deadline = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.held = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.1)
+        return self
+
+    def __exit__(self, *exc):
+        if self.held:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+        self.fh.close()
+
+
+# --- recording ----------------------------------------------------------------------------------
+
+def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float) -> list[dict]:
+    at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return [{"at": at, "session_id": session_id, "project": project, "agent": r["agent"],
+             "agent_type": r["agent_type"], "agent_id": r["agent_id"], "model": r["model"],
+             **{k: r[k] for k in TOKEN_KEYS}, "total_tokens": r["total_tokens"],
+             "cost_usd": r["cost_usd"] or 0.0, "priced": r["cost_usd"] is not None}
+            for r in rows]
+
+
+def loki_streams(lines: list[dict], ts_ns: int) -> list[dict]:
+    streams = []
+    for line in lines:
+        labels = {"service": "claude-code", "event_type": "agent_usage", "source_kind": "interactive",
+                  "model": LABEL_RE.sub("-", line["model"])[:80]}
+        streams.append({"stream": labels, "values": [[str(ts_ns), json.dumps(line, ensure_ascii=False)]]})
+    return streams
+
+
+def post_json(url: str, payload: object, timeout: float = 2) -> None:
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=timeout).close()
+
+
+def record(transcript: Path, session_id: str, project: str, prices: dict) -> int:
+    """Record the messages not recorded before (any session). Returns the number of lines written.
+
+    Call with the lock held. Loki goes first: if it is configured and fails, nothing is written
+    and the ids stay unrecorded, so the next hook retries without a duplicate in the ledger.
+    """
+    now = time.time()
+    seen_path = state_dir() / "seen.json"
+    seen = {k: v for k, v in _read_json(seen_path).items()
+            if isinstance(v, (int, float)) and now - v < SEEN_TTL_S}
+    new = [m for m in collect(transcript) if m["id"] not in seen]
+    rows = [r for r in aggregate(new, prices) if r["total_tokens"]]
+    if not rows:
+        return 0
+    lines = ledger_lines(rows, session_id, project, now)
+    url = os.environ.get("CLAUDE_USAGE_LOKI_URL", "")
+    if url:
+        post_json(f"{url.rstrip('/')}/loki/api/v1/push", {"streams": loki_streams(lines, time.time_ns())})
+    ledger = state_dir() / "ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger, "a", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+    seen.update({m["id"]: now for m in new})
+    _write_json(seen_path, seen)
+    return len(lines)
+
+
+def stamp_path(session_id: str) -> Path:
+    return state_dir() / f"{session_id}.stamp"
+
+
+def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
+    """What one hook call does for one session; `event` is SessionEnd, Stop or SessionStart."""
+    stamp = _read_json(stamp_path(session_id))
+    interval = float(os.environ.get("CLAUDE_USAGE_INTERVAL_S", "120"))
+    if event == "Stop" and time.time() - float(stamp.get("at", 0)) < interval:
+        return
+    with locked(wait=LOCK_WAIT_S if event != "Stop" else 0.0) as lock:
+        if not lock.held:
+            return
+        # The stamp is written before recording: a slow or dead Loki costs one timeout per
+        # interval, not one per turn.
+        _write_json(stamp_path(session_id), {"at": time.time(), "transcript": str(transcript),
+                                             "project": project})
+        record(transcript, session_id, project, load_prices())
+
+
+def sweep(max_age_s: float = 7 * 86400) -> None:
+    """Record the rest of earlier sessions that ended without a SessionEnd (a crash)."""
+    now = time.time()
+    if not state_dir().is_dir():
+        return
+    for path in sorted(state_dir().glob("*.stamp")):
+        stamp = _read_json(path)
+        transcript = Path(str(stamp.get("transcript") or ""))
+        if now - path.stat().st_mtime > max_age_s or not transcript.is_file():
+            continue
+        if transcript.stat().st_mtime <= float(stamp.get("at", 0)):
+            continue  # nothing written since the last recording
+        try:
+            with locked(wait=LOCK_WAIT_S) as lock:
+                if lock.held:
+                    record(transcript, path.name.removesuffix(".stamp"),
+                           str(stamp.get("project") or ""), load_prices())
+                    _write_json(path, {**stamp, "at": time.time()})
+        except Exception as exc:  # noqa: BLE001
+            print(f"usage-tools: sweep {path.name}: {exc}", file=sys.stderr)
+
+
+def hook() -> int:
+    try:
+        event = json.load(sys.stdin)
+        name = str(event.get("hook_event_name") or "SessionEnd")
+        if name == "SessionStart":
+            sweep()
+            return 0
+        session_id = str(event.get("session_id") or "")
+        transcript = Path(str(event.get("transcript_path") or ""))
+        if session_id and transcript.is_file():
+            project = Path(str(event.get("cwd") or "")).name
+            flush(session_id, transcript, project, name)
+    except Exception as exc:  # noqa: BLE001 — bookkeeping must never fail a session
+        print(f"usage-tools: {exc}", file=sys.stderr)
+    return 0
+
+
+# --- reports ------------------------------------------------------------------------------------
+
+def find_transcript(session_id: str) -> Path | None:
+    hits = glob.glob(str(config_dir() / "projects" / "*" / f"{session_id}.jsonl"))
+    return Path(hits[0]) if hits else None
+
+
+def summarize(rows: list[dict]) -> dict:
+    """Totals per agent (main, subagent:<type>) and overall."""
+    agents: dict[str, dict] = {}
+    unpriced = sorted({r["model"] for r in rows if r["cost_usd"] is None})
+    for row in rows:
+        a = agents.setdefault(row["agent"], {"total_tokens": 0, "cost_usd": 0.0, "runs": set()})
+        a["total_tokens"] += row["total_tokens"]
+        a["cost_usd"] += row["cost_usd"] or 0.0
+        if row["agent_id"]:
+            a["runs"].add(row["agent_id"])
+    for a in agents.values():
+        a["runs"] = len(a["runs"]) or 1
+    return {"agents": agents,
+            "total_tokens": sum(a["total_tokens"] for a in agents.values()),
+            "cost_usd": sum(a["cost_usd"] for a in agents.values()),
+            "unpriced_models": unpriced}
+
+
+def format_tokens(n: int) -> str:
+    return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
+def summary_line(summary: dict) -> str:
+    """One line: the total, then the split per agent."""
+    parts = []
+    for name, a in sorted(summary["agents"].items(), key=lambda kv: -kv[1]["cost_usd"]):
+        runs = f" ×{a['runs']}" if name != "main" and a["runs"] > 1 else ""
+        parts.append(f"{name}{runs} {a['cost_usd']:.2f} USD / {format_tokens(a['total_tokens'])}")
+    line = (f"Cost (API-equivalent): {summary['cost_usd']:.2f} USD, "
+            f"{format_tokens(summary['total_tokens'])} tokens — " + "; ".join(parts))
+    if summary["unpriced_models"]:
+        line += f" (no price for {', '.join(summary['unpriced_models'])})"
+    return line
+
+
+def report(args: argparse.Namespace) -> int:
+    session_id = args.session or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    transcript = Path(args.transcript) if args.transcript else (
+        find_transcript(session_id) if session_id else None)
+    if transcript is None or not transcript.is_file():
+        print("no transcript: pass --session or --transcript", file=sys.stderr)
+        return 1
+    rows = session_usage(transcript, load_prices())
+    summary = summarize(rows)
+    if args.json:
+        json.dump({"rows": rows, **summary}, sys.stdout, indent=2)
+        print()
+    else:
+        print(summary_line(summary))
+    return 0
+
+
+def ledger_summary(days: int, now: float | None = None) -> dict:
+    """Cost per day and per agent type over the last `days` days of the ledger."""
+    cutoff = datetime.fromtimestamp((now or time.time()) - days * 86400, timezone.utc).strftime("%Y-%m-%d")
+    by_day: dict[str, dict] = {}
+    by_agent: dict[str, float] = {}
+    total = 0.0
+    try:
+        fh = open(state_dir() / "ledger.jsonl", encoding="utf-8")
+    except OSError:
+        return {"days": days, "total_cost_usd": 0.0, "by_day": {}, "by_agent": {}}
+    with fh:
+        for raw in fh:
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            day = str(line.get("at", ""))[:10]
+            if day < cutoff:
+                continue
+            cost = float(line.get("cost_usd") or 0.0)
+            d = by_day.setdefault(day, {"cost_usd": 0.0, "total_tokens": 0})
+            d["cost_usd"] += cost
+            d["total_tokens"] += int(line.get("total_tokens") or 0)
+            by_agent[line.get("agent", "?")] = by_agent.get(line.get("agent", "?"), 0.0) + cost
+            total += cost
+    return {"days": days, "total_cost_usd": total, "by_day": dict(sorted(by_day.items())),
+            "by_agent": dict(sorted(by_agent.items(), key=lambda kv: -kv[1]))}
+
+
+def summary_cmd(args: argparse.Namespace) -> int:
+    data = ledger_summary(args.days)
+    if args.json:
+        json.dump(data, sys.stdout, indent=2)
+        print()
+        return 0
+    print(f"Last {data['days']} days: {data['total_cost_usd']:.2f} USD (API-equivalent)")
+    for day, d in data["by_day"].items():
+        print(f"  {day}  {d['cost_usd']:8.2f} USD  {format_tokens(d['total_tokens'])} tokens")
+    for agent, cost in data["by_agent"].items():
+        print(f"  {agent:<28} {cost:8.2f} USD")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("hook")
+    rep = sub.add_parser("report")
+    rep.add_argument("--session")
+    rep.add_argument("--transcript")
+    rep.add_argument("--json", action="store_true")
+    summ = sub.add_parser("summary")
+    summ.add_argument("--days", type=int, default=7)
+    summ.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv[1:])
+    return {"hook": lambda _: hook(), "report": report, "summary": summary_cmd}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

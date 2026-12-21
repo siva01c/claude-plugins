@@ -3,4 +3,5 @@
 .DS_Store
 .env
 .claude/settings.local.json
-.claude
+.claude__pycache__/
+*.pyc

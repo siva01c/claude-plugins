@@ -1,0 +1,296 @@
+"""Tests for session_usage.py.
+
+    python3 -m unittest discover -s usage-tools/tests -v
+"""
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "session_usage.py"
+_spec = importlib.util.spec_from_file_location("session_usage", SCRIPT)
+su = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(su)
+
+PRICES = {"cache_write_5m_x": 1.25, "cache_write_1h_x": 2.0,
+          "models": {"claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.2},
+                     "claude-haiku-5-5": {"input": 0.1, "output": 0.5, "cache_read": 0.01}}}
+SESSION = "11111111-2222-3333-4444-555555555555"
+
+
+def assistant(msg_id, model, **usage):
+    return json.dumps({"type": "assistant", "isSidechain": False,
+                       "message": {"id": msg_id, "model": model, "usage": usage}})
+
+
+def write_session(root: Path, main_lines, subagents=(), session=SESSION):
+    transcript = root / f"{session}.jsonl"
+    transcript.write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+    for agent_id, agent_type, lines in subagents:
+        d = root / session / "subagents"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"agent-{agent_id}.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (d / f"agent-{agent_id}.meta.json").write_text(json.dumps({"agentType": agent_type}))
+    return transcript
+
+
+class TempCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"CLAUDE_USAGE_DIR": str(self.root / "state"),
+                                           "CLAUDE_CONFIG_DIR": str(self.root / "cfg")})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("CLAUDE_USAGE_LOKI_URL", None)
+
+
+class ParseTest(TempCase):
+    def test_message_written_per_block_counts_once_with_its_largest_usage(self):
+        t = write_session(self.root, [
+            assistant("m1", "claude-opus-5-5", input_tokens=10, output_tokens=5),
+            assistant("m1", "claude-opus-5-5", input_tokens=10, output_tokens=40),
+            assistant("m2", "claude-opus-5-5", input_tokens=1, output_tokens=2),
+            "not json",
+            assistant("m3", "<synthetic>", input_tokens=999),
+        ])
+        rows = su.session_usage(t, PRICES)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["input_tokens"], rows[0]["output_tokens"]), (11, 42))
+
+    def test_main_agent_and_every_subagent_get_their_own_rows(self):
+        t = write_session(self.root,
+                          [assistant("m1", "claude-opus-5-5", input_tokens=100, output_tokens=10)],
+                          [("a1", "web-fetch", [assistant("s1", "claude-haiku-5-5", input_tokens=50)]),
+                           ("a2", "Explore", [assistant("s2", "claude-haiku-5-5", output_tokens=7)])])
+        rows = su.session_usage(t, PRICES)
+        self.assertEqual([(r["agent"], r["agent_id"], r["model"]) for r in rows],
+                         [("main", "", "claude-opus-5-5"),
+                          ("subagent:Explore", "a2", "claude-haiku-5-5"),
+                          ("subagent:web-fetch", "a1", "claude-haiku-5-5")])
+
+    def test_subagent_without_meta_is_unknown_not_a_crash(self):
+        t = write_session(self.root, [assistant("m1", "claude-opus-5-5", input_tokens=1)],
+                          [("a1", "x", [assistant("s1", "claude-opus-5-5", input_tokens=1)])])
+        (self.root / SESSION / "subagents" / "agent-a1.meta.json").unlink()
+        self.assertIn("subagent:unknown", [r["agent"] for r in su.session_usage(t, PRICES)])
+
+    def test_a_message_copied_into_the_main_transcript_is_counted_once_for_the_subagent(self):
+        t = write_session(self.root, [assistant("s1", "claude-haiku-5-5", input_tokens=50)],
+                          [("a1", "web-fetch", [assistant("s1", "claude-haiku-5-5", input_tokens=50)])])
+        rows = su.session_usage(t, PRICES)
+        self.assertEqual([(r["agent"], r["input_tokens"]) for r in rows], [("subagent:web-fetch", 50)])
+
+
+class CostTest(unittest.TestCase):
+    def test_every_token_kind_has_its_price(self):
+        usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000,
+                 "cache_read_input_tokens": 1_000_000, "cache_creation_input_tokens": 2_000_000,
+                 "cache_write_1h_tokens": 1_000_000}
+        # 4 + 20 + 0.2 + 1M of 5m write (4*1.25) + 1M of 1h write (4*2)
+        self.assertAlmostEqual(su.cost_usd("claude-opus-5-5", usage, PRICES), 37.2)
+
+    def test_unknown_model_is_unpriced_and_a_dated_id_matches_its_base(self):
+        self.assertIsNone(su.cost_usd("claude-future-9", {"input_tokens": 5}, PRICES))
+        self.assertIsNotNone(su.cost_usd("claude-haiku-5-5-20260101", {"input_tokens": 5}, PRICES))
+
+    def test_shipped_price_file_is_valid_and_covers_the_current_models(self):
+        prices = su.load_prices()
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"):
+            price = su.price_for(model, prices)
+            self.assertIsNotNone(price, model)
+            self.assertTrue({"input", "output", "cache_read"} <= set(price), model)
+
+    def test_own_price_file_overrides_the_shipped_one(self):
+        own = Path(tempfile.mkdtemp()) / "p.json"
+        own.write_text(json.dumps({"models": {"m": {"input": 1, "output": 1, "cache_read": 1}}}))
+        with mock.patch.dict(os.environ, {"CLAUDE_USAGE_PRICES": str(own)}):
+            self.assertEqual(list(su.load_prices()["models"]), ["m"])
+
+
+class RecordCase(TempCase):
+    def setUp(self):
+        super().setUp()
+        self.transcript = write_session(
+            self.root, [assistant("m1", "claude-opus-5-5", input_tokens=100, output_tokens=10)],
+            [("a1", "web-fetch", [assistant("s1", "claude-haiku-5-5", input_tokens=50)])])
+        patch = mock.patch.object(su, "load_prices", return_value=PRICES)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def hook(self, event_name, session=SESSION, transcript=None, cwd="/work/my-project"):
+        event = {"session_id": session, "transcript_path": str(transcript or self.transcript),
+                 "hook_event_name": event_name, "cwd": cwd}
+        with mock.patch("sys.stdin", io.StringIO(json.dumps(event))):
+            return su.hook()
+
+    def ledger(self):
+        path = self.root / "state" / "ledger.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def append(self, msg_id, **usage):
+        with open(self.transcript, "a", encoding="utf-8") as fh:
+            fh.write(assistant(msg_id, "claude-opus-5-5", **usage) + "\n")
+
+
+class LedgerTest(RecordCase):
+    def test_a_line_per_agent_and_model_with_cost_and_project(self):
+        self.assertEqual(self.hook("SessionEnd"), 0)
+        lines = self.ledger()
+        self.assertEqual(len(lines), 2)
+        main = next(line for line in lines if line["agent"] == "main")
+        self.assertEqual((main["session_id"], main["project"], main["priced"]),
+                         (SESSION, "my-project", True))
+        self.assertAlmostEqual(main["cost_usd"], (100 * 4 + 10 * 20) / 1e6, places=5)
+        self.assertEqual(next(line for line in lines if line["agent_id"] == "a1")["agent"],
+                         "subagent:web-fetch")
+
+    def test_repeat_writes_nothing_and_growth_only_the_new_messages(self):
+        self.hook("SessionEnd")
+        self.hook("SessionEnd")
+        self.assertEqual(len(self.ledger()), 2)
+        self.append("m2", output_tokens=30)
+        self.hook("SessionEnd")
+        lines = self.ledger()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual((lines[-1]["output_tokens"], lines[-1]["input_tokens"]), (30, 0))
+
+    def test_a_forked_session_with_a_copied_history_records_only_its_own_messages(self):
+        self.hook("SessionEnd")
+        fork_id = "99999999-0000-0000-0000-000000000000"
+        fork = self.root / f"{fork_id}.jsonl"
+        fork.write_text(self.transcript.read_text() + assistant("m9", "claude-opus-5-5", output_tokens=7) + "\n")
+        self.hook("SessionEnd", session=fork_id, transcript=fork)
+        last = self.ledger()[-1]
+        self.assertEqual((len(self.ledger()), last["session_id"], last["output_tokens"]), (3, fork_id, 7))
+
+    def test_a_locked_state_makes_stop_skip_instead_of_wait(self):
+        with su.locked():
+            self.hook("Stop")
+        self.assertEqual(self.ledger(), [])
+
+    def test_garbage_input_and_a_missing_transcript_still_exit_zero(self):
+        with mock.patch("sys.stdin", io.StringIO("not json")):
+            self.assertEqual(su.hook(), 0)
+        self.assertEqual(self.hook("SessionEnd", transcript=self.root / "nope.jsonl"), 0)
+        self.assertEqual(self.ledger(), [])
+
+
+class StopTest(RecordCase):
+    def test_stop_within_the_interval_does_not_record_but_session_end_does(self):
+        self.hook("Stop")
+        self.assertEqual(len(self.ledger()), 2)
+        self.append("m2", input_tokens=5)
+        self.hook("Stop")
+        self.assertEqual(len(self.ledger()), 2)
+        self.hook("SessionEnd")
+        self.assertEqual(len(self.ledger()), 3)
+
+    def test_session_start_records_the_rest_of_a_crashed_session(self):
+        self.hook("Stop")
+        self.append("m2", output_tokens=11)  # written after the last recording, then the terminal died
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000")
+        self.assertEqual((len(self.ledger()), self.ledger()[-1]["output_tokens"]), (3, 11))
+        self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000")
+        self.assertEqual(len(self.ledger()), 3)
+
+
+class LokiTest(RecordCase):
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"CLAUDE_USAGE_LOKI_URL": "http://loki.example"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_lines_are_pushed_with_agent_in_the_body_not_in_the_labels(self):
+        with mock.patch.object(su, "post_json") as post:
+            self.hook("SessionEnd")
+        url, payload = post.call_args.args
+        self.assertEqual(url, "http://loki.example/loki/api/v1/push")
+        labels = payload["streams"][0]["stream"]
+        self.assertEqual(labels["event_type"], "agent_usage")
+        self.assertNotIn("agent", labels)
+        body = json.loads(payload["streams"][0]["values"][0][1])
+        self.assertIn("agent", body)
+
+    def test_a_failed_push_writes_nothing_and_is_retried_without_a_duplicate(self):
+        with mock.patch.object(su, "post_json", side_effect=OSError("down")):
+            self.assertEqual(self.hook("SessionEnd"), 0)
+        self.assertEqual(self.ledger(), [])
+        with mock.patch.object(su, "post_json"):
+            self.hook("SessionEnd")
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_a_dead_loki_costs_one_attempt_per_interval_not_one_per_turn(self):
+        calls = []
+
+        def down(*args, **kwargs):
+            calls.append(1)
+            raise OSError("down")
+        with mock.patch.object(su, "post_json", side_effect=down):
+            for _ in range(3):
+                self.hook("Stop")
+        self.assertEqual(len(calls), 1)
+
+
+class ReportTest(RecordCase):
+    def test_line_names_total_and_each_agent_and_flags_unpriced_models(self):
+        rows = [
+            {"agent": "main", "agent_id": "", "model": "claude-opus-5-5", "total_tokens": 2_000_000,
+             "cost_usd": 1.5},
+            {"agent": "subagent:Explore", "agent_id": "a", "model": "claude-haiku-5-5",
+             "total_tokens": 40_000, "cost_usd": 0.01},
+            {"agent": "subagent:Explore", "agent_id": "b", "model": "claude-future-9",
+             "total_tokens": 1_000, "cost_usd": None},
+        ]
+        line = su.summary_line(su.summarize(rows))
+        self.assertIn("1.51 USD", line)
+        self.assertIn("main 1.50 USD / 2.00M", line)
+        self.assertIn("subagent:Explore ×2 0.01 USD / 41k", line)
+        self.assertIn("no price for claude-future-9", line)
+
+    def test_report_reads_a_transcript_and_summary_reads_the_ledger(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            code = su.main(["x", "report", "--transcript", str(self.transcript)])
+        self.assertEqual(code, 0)
+        self.assertIn("Cost (API-equivalent)", out.getvalue())
+        self.hook("SessionEnd")
+        data = su.ledger_summary(7)
+        self.assertEqual(sorted(data["by_agent"]), ["main", "subagent:web-fetch"])
+        self.assertGreater(data["total_cost_usd"], 0)
+
+    def test_report_without_a_transcript_fails_clearly(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}), \
+                mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(su.main(["x", "report"]), 1)
+
+
+class PluginLayoutTest(unittest.TestCase):
+    """The plugin must stay standalone: nothing from the repo it was written in."""
+
+    def test_hooks_use_the_plugin_root_and_every_event_is_registered(self):
+        hooks = json.loads((SCRIPT.parents[1] / "hooks" / "hooks.json").read_text())["hooks"]
+        self.assertEqual(sorted(hooks), ["SessionEnd", "SessionStart", "Stop"])
+        for groups in hooks.values():
+            for group in groups:
+                for hook in group["hooks"]:
+                    self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/session_usage.py", hook["command"])
+
+    def test_plugin_files_carry_no_private_references(self):
+        for path in SCRIPT.parents[1].rglob("*"):
+            if path.is_file() and path.suffix in {".py", ".json", ".md"} and "tests" not in path.parts:
+                text = path.read_text(encoding="utf-8")
+                for needle in ("LKV", "localhost:", "/home/", "Redmine"):
+                    self.assertNotIn(needle, text, f"{needle} in {path.name}")
+
+
+if __name__ == "__main__":
+    unittest.main()
