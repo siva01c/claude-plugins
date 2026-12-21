@@ -10,21 +10,21 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 
 | Plugin | Version | Contents |
 |---|---|---|
-| [drupal-dev-tools](drupal-dev-tools/) | 4.1.0 | `/drupal-dev-tools:drupal` audit command, skills: module development, security review |
+| [drupal-dev-tools](drupal-dev-tools/) | 4.2.0 | `/drupal-dev-tools:drupal` audit command, skills: module development, DTO design, security review |
 | [ddev-tools](ddev-tools/) | 1.0.0 | `drupal-ddev` agent, skill: DDEV operations for Drupal projects |
 | [git-tools](git-tools/) | 1.0.0 | Skill: git worktrees for parallel, conflict-free work |
-| [security-tools](security-tools/) | 1.1.0 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
+| [security-tools](security-tools/) | 1.1.1 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
 | [docker-tools](docker-tools/) | 1.0.0 | Skills: Docker Compose for Drupal stacks, Docker Model Runner for local AI models |
 | [cicd-tools](cicd-tools/) | 1.1.0 | Skills: GitLab CI and GitHub Actions pipelines for Drupal projects |
 | [workflow-tools](workflow-tools/) | 1.1.0 | Skills: phased feature/deploy workflows and a tiny-fix path, rigor scaled to risk |
-| [quality-tools](quality-tools/) | 1.1.0 | Skills: SOLID and DRY design review rules; hook: phpstan on every edited custom PHP file |
+| [quality-tools](quality-tools/) | 1.1.0 | Skills: SOLID and DRY design review rules, technical-debt audit; hook: phpstan on every edited custom PHP file |
 
 ### drupal-dev-tools
 
 Comprehensive Drupal 11 toolkit:
 
 - **Slash command `/drupal-dev-tools:drupal`** — full code audit of custom themes and modules: Drupal 11 standards, security (SQL injection, XSS, unsafe input), SOLID/DRY design review, duplication, refactoring recommendations. Starts the security section from a Semgrep scan when `security-tools` is installed and Semgrep can run.
-- **Skills** — `drupal-module-development`, `drupal-security-review`.
+- **Skills** — `drupal-module-development`, `drupal-dto`, `drupal-security-review`.
 
 ### ddev-tools
 
@@ -63,10 +63,11 @@ Phased development workflows that orchestrate the other plugins' skills, with ri
 
 ### quality-tools
 
-Design review rules that pair with `security-tools:owasp-asvs` in a code review:
+Design review rules that pair with `security-tools:owasp-asvs` in a code review, and a technical-debt audit:
 
 - **`solid`** — SRP, OCP, LSP, ISP and DIP as review rules: what counts as a finding (a real cost today or on the next change), what is only taste, severity scale and what each finding must cite.
 - **`dry`** — duplicated *knowledge* (rules, constants, parsers, protocol details) rather than similar-looking text: what to look for, what is not a finding, severity by whether the copies have already drifted.
+- **`technical-debt`** — the debt of one project and the tasks it needs: outdated and end-of-life versions (PHP, Drupal core, Node, Python, databases, images, CI) and debt in code and process (deprecations, skipped tests, bypassed checks, CI that tests nothing, config drift). Read-only: it ranks findings by priority with evidence, shapes tasks and stories with subtasks, avoids duplicating open issues, and files nothing until you agree.
 - **phpstan hook** — a `PostToolUse` hook (`hooks/hooks.json`, enabled by installing the plugin, no `settings.json` edit) that runs phpstan on each custom Drupal PHP file right after Claude edits it, so a made-up or outdated API call comes back to the agent at once instead of at the end of the task.
 
 #### phpstan hook
@@ -242,6 +243,7 @@ claude-plugins/
 │   ├── commands/drupal.md
 │   └── skills/
 │       ├── drupal-module-development/SKILL.md
+│       ├── drupal-dto/SKILL.md
 │       └── drupal-security-review/SKILL.md
 ├── ddev-tools/
 │   ├── .claude-plugin/plugin.json
@@ -283,7 +285,8 @@ claude-plugins/
     │   └── tests/
     └── skills/
         ├── solid/SKILL.md
-        └── dry/SKILL.md
+        ├── dry/SKILL.md
+        └── technical-debt/SKILL.md
 ```
 
 ## Contributing
@@ -327,7 +330,19 @@ If you encounter any issues or have questions:
 
 ## Changelog
 
-### 2.3 (Latest)
+### 2.5 (Latest)
+
+- **New `quality-tools:technical-debt` skill** (quality-tools 1.1.0): finds a project's outdated and end-of-life versions and its debt in code and process, ranks the findings, and proposes tasks and stories with subtasks. Read-only until you agree.
+
+### 2.4
+
+- **New `drupal-dev-tools:drupal-dto` skill** (drupal-dev-tools 4.2.0): when a DTO is justified, PHP baseline per Drupal core, validation and mapping of external payloads, cacheability, DTOs kept in queues or caches, unit tests.
+
+### 2.3.1
+
+- **Fix `drupal-static-call-in-di-class`** (security-tools 1.1.1): the rule matched nothing, because Semgrep's PHP parser does not match a literal `\Drupal::` pattern; it now binds the class to a metavariable. `semgrep --test` passes for all rules, and a `semgrep-rules` GitHub workflow runs `--validate` and `--test` on every change to the rules.
+
+### 2.3
 
 - **New `security-tools:semgrep` skill** (security-tools 1.1.0): Semgrep SAST with `p/php`, `p/owasp-top-ten`, `p/secrets` and custom Drupal rules mapped to ASVS, triage verdicts per finding, rule fixtures for `semgrep --test`.
 - Optional Semgrep step in `feature-workflow` Phase 3 (workflow-tools 1.1.0) and in the `/drupal-dev-tools:drupal` audit (drupal-dev-tools 4.1.0).
