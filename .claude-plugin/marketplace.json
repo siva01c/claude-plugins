@@ -86,8 +86,8 @@
     {
       "name": "quality-tools",
       "source": "./quality-tools",
-      "description": "Design review skills — SOLID and DRY rules for code reviews, with severities and a clear line between a real design finding and style taste",
-      "version": "1.0.0",
+      "description": "Design review and debt skills — SOLID and DRY rules for code reviews, plus a technical-debt audit of versions, end of support and code debt that proposes the tasks a project needs",
+      "version": "1.1.0",
       "author": {
         "name": "Ludek Kvapil - siva01"
       }

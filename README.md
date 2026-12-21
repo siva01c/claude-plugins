@@ -17,7 +17,7 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 | [docker-tools](docker-tools/) | 1.0.0 | Skills: Docker Compose for Drupal stacks, Docker Model Runner for local AI models |
 | [cicd-tools](cicd-tools/) | 1.1.0 | Skills: GitLab CI and GitHub Actions pipelines for Drupal projects |
 | [workflow-tools](workflow-tools/) | 1.1.0 | Skills: phased feature/deploy workflows and a tiny-fix path, rigor scaled to risk |
-| [quality-tools](quality-tools/) | 1.0.0 | Skills: SOLID and DRY design review rules |
+| [quality-tools](quality-tools/) | 1.1.0 | Skills: SOLID and DRY design review rules, technical-debt audit |
 
 ### drupal-dev-tools
 
@@ -63,10 +63,11 @@ Phased development workflows that orchestrate the other plugins' skills, with ri
 
 ### quality-tools
 
-Design review rules that pair with `security-tools:owasp-asvs` in a code review:
+Design review rules that pair with `security-tools:owasp-asvs` in a code review, and a technical-debt audit:
 
 - **`solid`** — SRP, OCP, LSP, ISP and DIP as review rules: what counts as a finding (a real cost today or on the next change), what is only taste, severity scale and what each finding must cite.
 - **`dry`** — duplicated *knowledge* (rules, constants, parsers, protocol details) rather than similar-looking text: what to look for, what is not a finding, severity by whether the copies have already drifted.
+- **`technical-debt`** — the debt of one project and the tasks it needs: outdated and end-of-life versions (PHP, Drupal core, Node, Python, databases, images, CI) and debt in code and process (deprecations, skipped tests, bypassed checks, CI that tests nothing, config drift). Read-only: it ranks findings by priority with evidence, shapes tasks and stories with subtasks, avoids duplicating open issues, and files nothing until you agree.
 
 ## Installation
 
@@ -242,7 +243,8 @@ claude-plugins/
     ├── .claude-plugin/plugin.json
     └── skills/
         ├── solid/SKILL.md
-        └── dry/SKILL.md
+        ├── dry/SKILL.md
+        └── technical-debt/SKILL.md
 ```
 
 ## Contributing
@@ -286,7 +288,11 @@ If you encounter any issues or have questions:
 
 ## Changelog
 
-### 2.4 (Latest)
+### 2.5 (Latest)
+
+- **New `quality-tools:technical-debt` skill** (quality-tools 1.1.0): finds a project's outdated and end-of-life versions and its debt in code and process, ranks the findings, and proposes tasks and stories with subtasks. Read-only until you agree.
+
+### 2.4
 
 - **New `drupal-dev-tools:drupal-dto` skill** (drupal-dev-tools 4.2.0): when a DTO is justified, PHP baseline per Drupal core, validation and mapping of external payloads, cacheability, DTOs kept in queues or caches, unit tests.
 
