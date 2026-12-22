@@ -73,7 +73,7 @@ Design review rules that pair with `security-tools:owasp-asvs` in a code review:
 
 Not Drupal-specific: it works in any Claude Code project. Shows what a session cost, split into the main agent and every subagent, which a session total alone does not tell you.
 
-- **Hooks** (`SessionStart`, `Stop`, `SessionEnd`) read the session transcript and each subagent's transcript, price the tokens from `scripts/model-prices.json` and append one line per agent and model to a local ledger (`ledger.jsonl`). A message is recorded once, even when a session is resumed or forked; a session that ended without `SessionEnd` is recorded by the next `SessionStart`. Optional: set `CLAUDE_USAGE_LOKI_URL` and the same lines are pushed to Loki.
+- **Hooks** (`SessionStart`, `Stop`, `SessionEnd`) read the session transcript and each subagent's transcript, price the tokens from `scripts/model-prices.json` and append one line per day, agent, model and speed to a local ledger (`ledger.jsonl`). A message is recorded once, even when a session is resumed or forked; a session that ended without `SessionEnd` is recorded by the next `SessionStart`. Optional: set `CLAUDE_USAGE_LOKI_URL` and the same lines are pushed to Loki.
 - **`session-cost` skill and `/usage-tools:session-cost`** — the cost of the current session per agent (`Cost (API-equivalent): 2.41 USD, 10.25M tokens — main 1.90 USD / 8.1M; subagent:Explore ×2 0.51 USD / 2.1M`) and totals per day and agent over the last N days.
 - Tokens are exact, the price is the API list price: on a subscription it is a yardstick for comparing sessions, not an invoice. A model missing from the price file is counted with cost 0 and reported; point `CLAUDE_USAGE_PRICES` at your own copy to change prices.
 

@@ -87,6 +87,35 @@ class ParseTest(TempCase):
         rows = su.session_usage(t, PRICES)
         self.assertEqual([(r["agent"], r["input_tokens"]) for r in rows], [("subagent:web-fetch", 50)])
 
+    def test_a_workflow_agent_nested_deeper_is_counted_with_its_type(self):
+        t = write_session(self.root, [assistant("m1", "claude-opus-5-5", input_tokens=1)])
+        run = self.root / SESSION / "subagents" / "workflows" / "wf_1"
+        run.mkdir(parents=True)
+        (run / "agent-w1.jsonl").write_text(assistant("w1", "claude-haiku-5-5", input_tokens=9) + "\n")
+        (run / "agent-w1.meta.json").write_text(json.dumps({"agentType": "reviewer"}))
+        (run / "journal.jsonl").write_text("{}\n")
+        rows = su.session_usage(t, PRICES)
+        self.assertEqual([(r["agent"], r["agent_id"], r["input_tokens"]) for r in rows],
+                         [("main", "", 1), ("subagent:reviewer", "w1", 9)])
+
+    def test_fast_and_standard_messages_get_their_own_rows_and_rates(self):
+        t = write_session(self.root, [
+            assistant("m1", "claude-opus-5-5", output_tokens=1_000_000, speed="standard"),
+            assistant("m2", "claude-opus-5-5", output_tokens=1_000_000, speed="fast")])
+        rows = su.session_usage(t, su.load_prices(su.PRICES_FILE))
+        self.assertEqual({r["speed"]: round(r["cost_usd"], 6) for r in rows},
+                         {"standard": 20.0, "fast": 40.0})
+
+    def test_the_long_prompt_tier_applies_per_message_not_to_the_sum(self):
+        prices = su.load_prices(su.PRICES_FILE)
+        short = [assistant(f"m{i}", "claude-haiku-5-5", input_tokens=100_000) for i in range(3)]
+        rows = su.session_usage(write_session(self.root, short), prices)
+        self.assertAlmostEqual(rows[0]["cost_usd"], 0.03)
+        long = [assistant("m1", "claude-haiku-5-5", input_tokens=50_000,
+                          cache_read_input_tokens=100_000, output_tokens=1_000)]
+        rows = su.session_usage(write_session(self.root, long), prices)
+        self.assertAlmostEqual(rows[0]["cost_usd"], (50_000 * 0.5 + 100_000 * 0.05 + 1_000 * 2.5) / 1e6)
+
 
 class CostTest(unittest.TestCase):
     def test_every_token_kind_has_its_price(self):
@@ -102,10 +131,17 @@ class CostTest(unittest.TestCase):
 
     def test_shipped_price_file_is_valid_and_covers_the_current_models(self):
         prices = su.load_prices()
-        for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"):
+        for model in ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5", "claude-sonnet-5",
+                      "claude-fable-5", "claude-fable-5-1", "claude-haiku-4-5",
+                      "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"):
             price = su.price_for(model, prices)
             self.assertIsNotNone(price, model)
-            self.assertTrue({"input", "output", "cache_read"} <= set(price), model)
+            for rates in (price, price.get("fast", price), price.get("long_prompt", price)):
+                self.assertTrue({"input", "output", "cache_read"} <= set(rates), model)
+
+    def test_a_fast_message_of_a_model_without_fast_rates_costs_the_standard_price(self):
+        usage = {"output_tokens": 1_000_000, "speed": "fast"}
+        self.assertAlmostEqual(su.cost_usd("claude-opus-5-5", usage, PRICES), 20.0)
 
     def test_own_price_file_overrides_the_shipped_one(self):
         own = Path(tempfile.mkdtemp()) / "p.json"
@@ -170,6 +206,31 @@ class LedgerTest(RecordCase):
         last = self.ledger()[-1]
         self.assertEqual((len(self.ledger()), last["session_id"], last["output_tokens"]), (3, fork_id, 7))
 
+    def test_messages_are_booked_on_the_day_they_were_written(self):
+        written = time.time() - 3 * 86400
+        with open(self.transcript, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "type": "assistant", "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written)),
+                "message": {"id": "m0", "model": "claude-opus-5-5", "usage": {"output_tokens": 77}}}) + "\n")
+        self.hook("SessionEnd")
+        days = {line["output_tokens"]: line["at"][:10] for line in self.ledger() if line["agent"] == "main"}
+        self.assertEqual(days[77], time.strftime("%Y-%m-%d", time.gmtime(written)))
+        self.assertGreater(days[10], days[77])  # no timestamp: booked now
+
+    def test_the_growth_of_a_message_keeps_the_tier_of_its_whole_prompt(self):
+        prices = su.load_prices.return_value
+        haiku = {**prices["models"]["claude-haiku-5-5"],
+                 "long_prompt": {"over": 100_000, "input": 0.5, "output": 2.5, "cache_read": 0.05}}
+        with mock.patch.dict(prices["models"], {"claude-haiku-5-5": haiku}):
+            for output in (1_000, 3_000):
+                with open(self.transcript, "a", encoding="utf-8") as fh:
+                    fh.write(assistant("h1", "claude-haiku-5-5", input_tokens=150_000,
+                                       output_tokens=output) + "\n")
+                self.hook("SessionEnd")
+        last = self.ledger()[-1]
+        self.assertEqual((last["input_tokens"], last["output_tokens"]), (0, 2_000))
+        self.assertAlmostEqual(last["cost_usd"], 2_000 * 2.5 / 1e6)
+
     def test_a_locked_state_makes_stop_skip_instead_of_wait(self):
         with su.locked():
             self.hook("Stop")
@@ -233,6 +294,50 @@ class StopTest(RecordCase):
         os.utime(stamp, (stale, stale))
         su.sweep()
         self.assertFalse(stamp.exists())
+
+    def test_sweep_sees_a_subagent_that_kept_writing_after_the_last_recording(self):
+        self.hook("Stop")
+        sub = self.root / SESSION / "subagents" / "agent-a1.jsonl"
+        with open(sub, "a", encoding="utf-8") as fh:
+            fh.write(assistant("s2", "claude-haiku-5-5", output_tokens=13) + "\n")
+        os.utime(sub, (time.time() + 5, time.time() + 5))
+        su.sweep()
+        self.assertEqual((len(self.ledger()), self.ledger()[-1]["output_tokens"]), (3, 13))
+
+    def test_a_session_that_dies_before_its_first_stop_is_recorded_by_the_next_start(self):
+        text = self.transcript.read_text()
+        self.transcript.unlink()  # a new session has no transcript yet
+        self.hook("SessionStart")
+        self.assertEqual(self.ledger(), [])
+        self.transcript.write_text(text)
+        self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000",
+                  transcript=self.root / "other.jsonl")
+        self.assertEqual({(line["session_id"], line["project"]) for line in self.ledger()},
+                         {(SESSION, "my-project")})
+
+    def test_session_start_keeps_the_times_of_an_earlier_stamp(self):
+        self.hook("Stop")
+        before = json.loads(su.stamp_path(SESSION).read_text())
+        su.announce(SESSION, str(self.transcript), "my-project")
+        self.assertEqual(json.loads(su.stamp_path(SESSION).read_text()), before)
+
+    def test_a_starting_fork_leaves_the_copied_history_to_its_own_session(self):
+        self.hook("Stop")
+        self.append("m2", output_tokens=11)
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        fork_id = "00000000-0000-0000-0000-000000000000"  # sorts before the original
+        fork = self.root / f"{fork_id}.jsonl"
+        fork.write_text(self.transcript.read_text())
+        self.hook("SessionStart", session=fork_id, transcript=fork)
+        self.assertEqual({line["session_id"] for line in self.ledger()}, {SESSION})
+
+    def test_an_unusable_interval_falls_back_to_the_default(self):
+        for value in ("", "2m", "nan", "inf", "-1"):
+            with mock.patch.dict(os.environ, {"CLAUDE_USAGE_INTERVAL_S": value}):
+                self.assertEqual(su.stop_interval(), su.DEFAULT_INTERVAL_S, value)
+        with mock.patch.dict(os.environ, {"CLAUDE_USAGE_INTERVAL_S": "2m"}):
+            self.hook("Stop")
+        self.assertEqual(len(self.ledger()), 2)
 
     def test_sweep_stops_at_its_time_budget(self):
         self.hook("Stop")
@@ -306,6 +411,20 @@ class ReportTest(RecordCase):
         data = su.ledger_summary(7)
         self.assertEqual(sorted(data["by_agent"]), ["main", "subagent:web-fetch"])
         self.assertGreater(data["total_cost_usd"], 0)
+
+    def test_summary_names_the_unpriced_models_of_the_ledger(self):
+        state = self.root / "state"
+        state.mkdir()
+        priced = {"at": "2026-12-22T10:00:00Z", "agent": "main", "model": "claude-opus-5-5",
+                  "total_tokens": 1, "cost_usd": 1.0, "priced": True}
+        lines = [priced, {**priced, "model": "claude-future-9", "cost_usd": 0.0, "priced": False}]
+        (state / "ledger.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+        week = su.ledger_summary(7, su._epoch("2026-12-22T12:00:00Z"))
+        self.assertEqual(week["unpriced_models"], ["claude-future-9"])
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch.object(su, "ledger_summary", return_value=week):
+            su.main(["x", "summary"])
+        self.assertIn("no price for claude-future-9", out.getvalue())
 
     def test_report_without_a_transcript_fails_clearly(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}), \

@@ -11,8 +11,9 @@ description: >
 # Session cost
 
 The usage-tools hooks read every session's transcript and each subagent's transcript
-(`<session>/subagents/agent-*.jsonl`), price the tokens from `scripts/model-prices.json` and
-append one line per agent and model to a ledger. Tokens are exact; the price is the API list
+(`agent-*.jsonl` under `<session>/subagents/`), price every message from
+`scripts/model-prices.json` (fast mode and long prompts have their own rates) and append one line
+per day, agent, model and speed to a ledger. Tokens are exact; the price is the API list
 price, so on a subscription it is a yardstick for comparing work, not an invoice.
 
 ## The current session

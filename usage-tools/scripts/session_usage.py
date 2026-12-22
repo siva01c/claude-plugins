@@ -2,7 +2,8 @@
 """Tokens and API-equivalent cost of Claude Code sessions, per agent and subagent.
 
 Claude Code keeps a transcript per session (`<projects>/<dir>/<session>.jsonl`, the main agent)
-and one per subagent (`<session>/subagents/agent-*.jsonl` with a `.meta.json` naming its type).
+and one per subagent (`agent-*.jsonl` anywhere under `<session>/subagents/`, with a `.meta.json`
+naming its type).
 Every assistant message carries its `usage`, so tokens are exact; the price is computed from
 model-prices.json (list prices: on a subscription it is a yardstick, not an invoice).
 
@@ -10,7 +11,7 @@ model-prices.json (list prices: on a subscription it is a yardstick, not an invo
     session_usage.py report [--session ID | --transcript PATH] [--json]
     session_usage.py summary [--days N] [--json]  totals from the ledger, per day and agent
 
-`hook` appends one JSON line per agent and model to the ledger (ledger.jsonl in the state
+`hook` appends one JSON line per day, agent, model and speed to the ledger (ledger.jsonl in the state
 directory) and, when CLAUDE_USAGE_LOKI_URL is set, pushes the same lines to Loki first. Only
 usage not recorded before is written: the ids of recorded messages and the usage recorded for
 them are kept in seen.json (30 days) across sessions, so a resumed or forked session, whose
@@ -30,6 +31,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import os
 import re
 import sys
@@ -56,6 +58,7 @@ SEEN_TTL_S = 30 * 86400
 LOCK_WAIT_S = 3.0
 SWEEP_BUDGET_S = 6.0  # well under the hook's 10 s timeout
 STAMP_MAX_AGE_S = 7 * 86400
+DEFAULT_INTERVAL_S = 120.0
 
 
 def config_dir() -> Path:
@@ -77,11 +80,32 @@ def price_for(model: str, prices: dict) -> dict | None:
     return models.get(model) or models.get(DATED_RE.sub("", model))
 
 
+def prompt_tokens(usage: dict) -> int:
+    """The length of a message's prompt: all its input tokens, cache reads and writes included."""
+    return sum(usage.get(k, 0) for k in ("input_tokens", "cache_read_input_tokens",
+                                         "cache_creation_input_tokens"))
+
+
+def rates_for(price: dict, usage: dict) -> dict:
+    """The rates of one message: fast mode, the long-prompt tier, or the model's standard ones.
+
+    `prompt_tokens` in the usage wins over the sum of its tokens: when only the growth of a
+    message is priced, the tier still follows the whole prompt.
+    """
+    if usage.get("speed") == "fast" and "fast" in price:
+        return price["fast"]
+    tier = price.get("long_prompt")
+    if tier and usage.get("prompt_tokens", prompt_tokens(usage)) > tier["over"]:
+        return tier
+    return price
+
+
 def cost_usd(model: str, usage: dict, prices: dict) -> float | None:
-    """API-equivalent cost of one usage dict, or None when the model has no price."""
+    """API-equivalent cost of one message's usage, or None when the model has no price."""
     price = price_for(model, prices)
     if price is None:
         return None
+    price = rates_for(price, usage)
     one_hour = usage.get("cache_write_1h_tokens", 0)
     five_min = max(usage.get("cache_creation_input_tokens", 0) - one_hour, 0)
     total = (usage.get("input_tokens", 0) * price["input"]
@@ -112,7 +136,7 @@ def _epoch(value: object) -> float:
 # --- reading the transcripts --------------------------------------------------------------------
 
 def read_messages(path: Path) -> dict[str, dict]:
-    """The assistant messages of one transcript: {message id: {model, tokens..., 1h cache}}.
+    """The assistant messages of one transcript: {message id: {model, speed, tokens..., 1h cache}}.
 
     Claude Code writes an assistant message once per content block, all with the same
     `message.id`; the largest value of every field per id is the message's real usage.
@@ -142,8 +166,11 @@ def read_messages(path: Path) -> dict[str, dict]:
             record = {key: _int(usage.get(key)) for key in TOKEN_KEYS}
             record["cache_write_1h_tokens"] = (
                 _int(cache.get("ephemeral_1h_input_tokens")) if isinstance(cache, dict) else 0)
-            seen = messages.setdefault(msg_id, {"model": model, "ts": 0.0, **{k: 0 for k in record}})
+            seen = messages.setdefault(msg_id, {"model": model, "speed": "standard", "ts": 0.0,
+                                                **{k: 0 for k in record}})
             seen["model"] = model
+            if usage.get("speed") == "fast":
+                seen["speed"] = "fast"
             seen["ts"] = max(seen["ts"], _epoch(entry.get("timestamp")))
             for k, v in record.items():
                 seen[k] = max(seen[k], v)
@@ -151,18 +178,20 @@ def read_messages(path: Path) -> dict[str, dict]:
 
 
 def subagent_files(transcript: Path) -> list[tuple[Path, dict]]:
-    """Each subagent transcript of the session with its meta.json (agentType, ...)."""
-    found = []
-    for path in sorted(glob.glob(str(transcript.with_suffix("") / "subagents" / "agent-*.jsonl"))):
-        meta: dict = {}
-        try:
-            with open(path[:-len(".jsonl")] + ".meta.json", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-                meta = loaded if isinstance(loaded, dict) else {}
-        except (OSError, ValueError):
-            pass
-        found.append((Path(path), meta))
-    return found
+    """Each subagent transcript of the session with its meta.json (agentType, ...).
+
+    Agents of a workflow are nested deeper: `subagents/workflows/<run>/agent-*.jsonl`.
+    """
+    return [(path, _read_json(path.with_suffix(".meta.json"))) for path in subagent_paths(transcript)]
+
+
+def subagent_paths(transcript: Path) -> list[Path]:
+    return sorted((transcript.with_suffix("") / "subagents").rglob("agent-*.jsonl"))
+
+
+def last_written(transcript: Path) -> float:
+    """The newest mtime of the session's main and subagent transcripts."""
+    return max(path.stat().st_mtime for path in (transcript, *subagent_paths(transcript)))
 
 
 def collect(transcript: Path) -> list[dict]:
@@ -187,26 +216,31 @@ def collect(transcript: Path) -> list[dict]:
 
 
 def aggregate(messages: list[dict], prices: dict) -> list[dict]:
-    """One row per (agent, model): tokens, total_tokens and cost_usd (None = unpriced model)."""
+    """One row per (agent, model, speed): tokens, total_tokens and cost_usd (None = unpriced model).
+
+    Every message is priced on its own, because its rates depend on the length of its prompt.
+    """
     buckets: dict[tuple, dict] = {}
     for m in messages:
-        key = (m["agent"], m["agent_id"], m["model"])
+        key = (m["agent"], m["agent_id"], m["model"], m["speed"])
         row = buckets.setdefault(key, {"agent": m["agent"], "agent_type": m["agent_type"],
                                        "agent_id": m["agent_id"], "model": m["model"],
-                                       **{k: 0 for k in ALL_KEYS}})
+                                       "speed": m["speed"], **{k: 0 for k in ALL_KEYS},
+                                       "cost_usd": 0.0})
         for k in ALL_KEYS:
             row[k] += m[k]
+        cost = cost_usd(m["model"], m, prices)
+        row["cost_usd"] = None if cost is None else row["cost_usd"] + cost
     rows = []
     for key in sorted(buckets, key=lambda k: (k[0] != "main", k)):
         row = buckets[key]
         row["total_tokens"] = sum(row[k] for k in TOKEN_KEYS)
-        row["cost_usd"] = cost_usd(row["model"], row, prices)
         rows.append(row)
     return rows
 
 
 def session_usage(transcript: Path, prices: dict) -> list[dict]:
-    """The whole session: one row per (agent, model)."""
+    """The whole session: one row per (agent, model, speed)."""
     return aggregate(collect(transcript), prices)
 
 
@@ -278,7 +312,7 @@ def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float) -> 
     at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [{"at": at, "session_id": session_id, "project": project, "agent": r["agent"],
              "agent_type": r["agent_type"], "agent_id": r["agent_id"], "model": r["model"],
-             **{k: r[k] for k in TOKEN_KEYS}, "total_tokens": r["total_tokens"],
+             "speed": r["speed"], **{k: r[k] for k in TOKEN_KEYS}, "total_tokens": r["total_tokens"],
              "cost_usd": r["cost_usd"] or 0.0, "priced": r["cost_usd"] is not None}
             for r in rows]
 
@@ -308,6 +342,9 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
     A message read while it was still being written is recorded again later with only what it
     grew by. A message older than SEEN_TTL_S is skipped: its id may have expired from seen.json,
     so a resumed session's copied history would otherwise count twice.
+
+    A line's `at` is the time of its messages, one line per UTC day they were written on. The
+    Loki timestamp stays the time of the push: Loki rejects old samples by default.
     """
     now = time.time()
     seen_path = state_dir() / "seen.json"
@@ -319,7 +356,8 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
               and now - v["t"] < SEEN_TTL_S and isinstance(v.get("u"), list)
               and len(v["u"]) == len(ALL_KEYS)):
             seen[k] = v
-    new, totals = [], {}
+    days: dict[int, list[dict]] = {}  # UTC day number → the unrecorded messages of that day
+    totals = {}
     for m in collect(transcript):
         if m.get("ts") and now - m["ts"] >= SEEN_TTL_S:
             continue
@@ -330,12 +368,16 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
         delta = {k: max(m[k] - d, 0) for k, d in zip(ALL_KEYS, done_u)}
         if not any(delta.values()):
             continue
-        new.append({**m, **delta})
+        ts = min(m["ts"] or now, now)
+        days.setdefault(int(ts // 86400), []).append(
+            {**m, **delta, "ts": ts, "prompt_tokens": prompt_tokens(m)})
         totals[m["id"]] = [max(m[k], d) for k, d in zip(ALL_KEYS, done_u)]
-    rows = [r for r in aggregate(new, prices) if r["total_tokens"]]
-    if not rows:
+    lines = []
+    for _, new in sorted(days.items()):
+        rows = [r for r in aggregate(new, prices) if r["total_tokens"]]
+        lines += ledger_lines(rows, session_id, project, max(m["ts"] for m in new))
+    if not lines:
         return 0
-    lines = ledger_lines(rows, session_id, project, now)
     url = os.environ.get("CLAUDE_USAGE_LOKI_URL", "")
     if url:
         post_json(f"{url.rstrip('/')}/loki/api/v1/push", {"streams": loki_streams(lines, time.time_ns())})
@@ -352,8 +394,26 @@ def stamp_path(session_id: str) -> Path:
     return state_dir() / f"{session_id}.stamp"
 
 
+def stop_interval() -> float:
+    """CLAUDE_USAGE_INTERVAL_S, or the default when it is empty or not a usable number."""
+    try:
+        value = float(os.environ.get("CLAUDE_USAGE_INTERVAL_S", ""))
+    except ValueError:
+        return DEFAULT_INTERVAL_S
+    return value if math.isfinite(value) and value >= 0 else DEFAULT_INTERVAL_S
+
+
+def announce(session_id: str, transcript: str, project: str) -> None:
+    """Stamp a starting session, so `sweep` finds it even if it dies before its first Stop.
+
+    The transcript may not exist yet. The times of an earlier stamp (a resumed session) are kept.
+    """
+    path = stamp_path(session_id)
+    _write_json(path, {"at": 0, **_read_json(path), "transcript": transcript, "project": project})
+
+
 def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
-    """What one hook call does for one session; `event` is SessionEnd, Stop or SessionStart.
+    """What one hook call does for one session; `event` is SessionEnd or Stop.
 
     The stamp keeps two times: `tried`, the last attempt, which throttles Stop (a slow or dead
     Loki costs one timeout per interval, not one per turn), and `at`, the start of the last
@@ -361,9 +421,8 @@ def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
     """
     path = stamp_path(session_id)
     stamp = _read_json(path)
-    interval = float(os.environ.get("CLAUDE_USAGE_INTERVAL_S", "120"))
     last_try = float(stamp.get("tried", stamp.get("at", 0)))
-    if event == "Stop" and time.time() - last_try < interval:
+    if event == "Stop" and time.time() - last_try < stop_interval():
         return
     with locked(wait=LOCK_WAIT_S if event != "Stop" else 0.0) as lock:
         if not lock.held:
@@ -376,18 +435,21 @@ def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
         _write_json(path, {**stamp, "at": started})
 
 
-def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S) -> None:
+def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
+          current: str = "") -> None:
     """Record the rest of earlier sessions that ended without a SessionEnd (a crash).
 
     Takes the lock once and stops after `budget_s` seconds, so the hook stays within its timeout;
     what is left waits for the next SessionStart. Stamps older than `max_age_s` are deleted.
+    The `current` session goes last: if it is a fork, the history it copied belongs to the
+    session that wrote it.
     """
     deadline = time.monotonic() + budget_s
     now = time.time()
     if not state_dir().is_dir():
         return
     todo = []
-    for path in sorted(state_dir().glob("*.stamp")):
+    for path in sorted(state_dir().glob("*.stamp"), key=lambda p: (p.stem == current, p)):
         try:
             if now - path.stat().st_mtime > max_age_s:
                 path.unlink()
@@ -396,7 +458,7 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S) 
             transcript = Path(str(stamp.get("transcript") or ""))
             if not transcript.is_file():
                 continue
-            if transcript.stat().st_mtime <= float(stamp.get("at", 0)):
+            if last_written(transcript) <= float(stamp.get("at", 0)):
                 continue  # nothing written since the last recording
             todo.append((path, stamp, transcript))
         except (OSError, ValueError, TypeError) as exc:
@@ -426,13 +488,14 @@ def hook() -> int:
     try:
         event = json.load(sys.stdin)
         name = str(event.get("hook_event_name") or "SessionEnd")
-        if name == "SessionStart":
-            sweep()
-            return 0
         session_id = str(event.get("session_id") or "")
         transcript = Path(str(event.get("transcript_path") or ""))
-        if session_id and transcript.is_file():
-            project = Path(str(event.get("cwd") or "")).name
+        project = Path(str(event.get("cwd") or "")).name
+        if name == "SessionStart":
+            if session_id and event.get("transcript_path"):
+                announce(session_id, str(transcript), project)
+            sweep(current=session_id)
+        elif session_id and transcript.is_file():
             flush(session_id, transcript, project, name)
     except Exception as exc:  # noqa: BLE001 — bookkeeping must never fail a session
         print(f"usage-tools: {exc}", file=sys.stderr)
@@ -468,17 +531,19 @@ def format_tokens(n: int) -> str:
     return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
 
 
+def unpriced_note(models: list[str]) -> str:
+    return f" (no price for {', '.join(models)})" if models else ""
+
+
 def summary_line(summary: dict) -> str:
     """One line: the total, then the split per agent."""
     parts = []
     for name, a in sorted(summary["agents"].items(), key=lambda kv: -kv[1]["cost_usd"]):
         runs = f" ×{a['runs']}" if name != "main" and a["runs"] > 1 else ""
         parts.append(f"{name}{runs} {a['cost_usd']:.2f} USD / {format_tokens(a['total_tokens'])}")
-    line = (f"Cost (API-equivalent): {summary['cost_usd']:.2f} USD, "
-            f"{format_tokens(summary['total_tokens'])} tokens — " + "; ".join(parts))
-    if summary["unpriced_models"]:
-        line += f" (no price for {', '.join(summary['unpriced_models'])})"
-    return line
+    return (f"Cost (API-equivalent): {summary['cost_usd']:.2f} USD, "
+            f"{format_tokens(summary['total_tokens'])} tokens — " + "; ".join(parts)
+            + unpriced_note(summary["unpriced_models"]))
 
 
 def report(args: argparse.Namespace) -> int:
@@ -503,11 +568,13 @@ def ledger_summary(days: int, now: float | None = None) -> dict:
     cutoff = datetime.fromtimestamp((now or time.time()) - days * 86400, timezone.utc).strftime("%Y-%m-%d")
     by_day: dict[str, dict] = {}
     by_agent: dict[str, float] = {}
+    unpriced: set[str] = set()
     total = 0.0
     try:
         fh = open(state_dir() / "ledger.jsonl", encoding="utf-8")
     except OSError:
-        return {"days": days, "total_cost_usd": 0.0, "by_day": {}, "by_agent": {}}
+        return {"days": days, "total_cost_usd": 0.0, "by_day": {}, "by_agent": {},
+                "unpriced_models": []}
     with fh:
         for raw in fh:
             try:
@@ -523,8 +590,11 @@ def ledger_summary(days: int, now: float | None = None) -> dict:
             d["total_tokens"] += int(line.get("total_tokens") or 0)
             by_agent[line.get("agent", "?")] = by_agent.get(line.get("agent", "?"), 0.0) + cost
             total += cost
+            if line.get("priced") is False:
+                unpriced.add(str(line.get("model", "?")))
     return {"days": days, "total_cost_usd": total, "by_day": dict(sorted(by_day.items())),
-            "by_agent": dict(sorted(by_agent.items(), key=lambda kv: -kv[1]))}
+            "by_agent": dict(sorted(by_agent.items(), key=lambda kv: -kv[1])),
+            "unpriced_models": sorted(unpriced)}
 
 
 def summary_cmd(args: argparse.Namespace) -> int:
@@ -533,7 +603,8 @@ def summary_cmd(args: argparse.Namespace) -> int:
         json.dump(data, sys.stdout, indent=2)
         print()
         return 0
-    print(f"Last {data['days']} days: {data['total_cost_usd']:.2f} USD (API-equivalent)")
+    print(f"Last {data['days']} days: {data['total_cost_usd']:.2f} USD (API-equivalent)"
+          + unpriced_note(data["unpriced_models"]))
     for day, d in data["by_day"].items():
         print(f"  {day}  {d['cost_usd']:8.2f} USD  {format_tokens(d['total_tokens'])} tokens")
     for agent, cost in data["by_agent"].items():
