@@ -446,6 +446,30 @@ class StopTest(RecordCase):
         self.hook("SessionEnd")
         self.assertEqual(len(self.ledger()), 2)
 
+    def test_a_lone_surrogate_in_a_name_does_not_poison_the_journal(self):
+        broken = write_session(self.root, [assistant("m1", "claude-opus-5-5\ud800", output_tokens=3)],
+                               session="cccccccc-0000-0000-0000-000000000000")
+        self.hook("SessionEnd", session="cccccccc-0000-0000-0000-000000000000", transcript=broken)
+        self.assertFalse((self.root / "state" / "pending.json").exists())
+        self.assertIn("claude-opus-5-5\ud800", [line["model"] for line in self.ledger()])
+        self.hook("SessionEnd")  # later recordings are not blocked
+        self.assertEqual(len(self.ledger()), 3)
+
+    def test_a_journal_that_cannot_be_applied_is_dropped_not_kept_for_ever(self):
+        state = self.root / "state"
+        state.mkdir()
+        (state / "ledger.jsonl").write_text('{"keep": 1}\n')
+        for journal in ({"ledger_size": 0, "lines": [{"a": 1}], "seen": 5},
+                        {"ledger_size": "x", "lines": [], "seen": {}},
+                        {"lines": [], "seen": {}},
+                        {"ledger_size": 0, "lines": 5, "seen": {}}):
+            (state / "pending.json").write_text(json.dumps(journal))
+            su.recover()
+            self.assertFalse((state / "pending.json").exists())
+        self.assertEqual((state / "ledger.jsonl").read_text(), '{"keep": 1}\n')  # nothing was cut
+        self.hook("SessionEnd")
+        self.assertEqual(len(self.ledger()), 3)
+
     def test_a_corrupt_journal_is_dropped_and_recording_goes_on(self):
         state = self.root / "state"
         state.mkdir()

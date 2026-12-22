@@ -390,16 +390,20 @@ def commit(lines: list[dict], seen_update: dict, seen: dict) -> None:
 
 
 def apply(journal: dict, seen: dict) -> None:
+    # ASCII only (json escapes the rest): encoding cannot fail on a lone surrogate in a model
+    # name or path, which would leave a journal that no run could ever apply. Built first, so a
+    # journal that cannot be read changes nothing.
+    payload = "".join(json.dumps(line) + "\n" for line in journal["lines"]).encode("ascii")
+    ledger_size, seen_update = journal["ledger_size"], dict(journal["seen"])
     ledger = state_dir() / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.touch()
     with open(ledger, "r+b") as fh:
-        if fh.seek(0, os.SEEK_END) > journal["ledger_size"]:
-            fh.truncate(journal["ledger_size"])  # a half-done append of this journal
+        if fh.seek(0, os.SEEK_END) > ledger_size:
+            fh.truncate(ledger_size)  # a half-done append of this journal
         fh.seek(0, os.SEEK_END)
-        fh.write("".join(json.dumps(line, ensure_ascii=False) + "\n"
-                         for line in journal["lines"]).encode("utf-8"))
-    seen.update(journal["seen"])
+        fh.write(payload)
+    seen.update(seen_update)
     _write_json(state_dir() / "seen.json", seen)
 
 
@@ -413,9 +417,12 @@ def recover() -> None:
     if not path.exists():
         return
     journal = _read_json(path)
-    if isinstance(journal.get("lines"), list) and isinstance(journal.get("seen"), dict) \
-            and isinstance(journal.get("ledger_size"), int):
+    try:
         apply(journal, _read_json(state_dir() / "seen.json"))
+    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+        # A journal that can never be applied would block every later recording: drop it. An
+        # OSError (disk full, permissions) propagates and the journal stays for the next try.
+        print(f"usage-tools: dropped an unusable journal: {exc}", file=sys.stderr)
     path.unlink()
 
 
