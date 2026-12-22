@@ -301,36 +301,61 @@ class StopTest(RecordCase):
         self.hook("SessionEnd")
         self.assertNotIn(999, [line["output_tokens"] for line in self.ledger()])
 
+    def age_stamp(self, days, session=SESSION):
+        """Make a session's stamp `days` old, its transcripts older still (nothing left to record)."""
+        path = su.stamp_path(session)
+        at = time.time() - days * 86400
+        path.write_text(json.dumps({**json.loads(path.read_text()), "at": at}))
+        for transcript in (self.transcript, *self.root.glob(f"{session}/subagents/*.jsonl")):
+            os.utime(transcript, (at - 60, at - 60))
+
     def test_sweep_deletes_stale_stamps(self):
         self.hook("Stop")
-        stamp = su.stamp_path(SESSION)
-        stale = time.time() - su.STAMP_MAX_AGE_S - 60
-        os.utime(stamp, (stale, stale))
+        self.age_stamp(su.STAMP_MAX_AGE_S / 86400 + 1)
         su.sweep()
-        self.assertFalse(stamp.exists())
+        self.assertFalse(su.stamp_path(SESSION).exists())
 
     def test_a_stale_stamp_with_usage_left_is_recorded_before_it_is_deleted(self):
         self.hook("Stop")
-        self.append("m2", output_tokens=11)
-        stamp = su.stamp_path(SESSION)
-        old = time.time() - su.STAMP_MAX_AGE_S - 3 * 86400
-        os.utime(stamp, (old, old))
-        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        self.age_stamp(su.STAMP_MAX_AGE_S / 86400 + 3)
+        self.append("m2", output_tokens=11)  # written after the stale recording
         su.sweep()
         self.assertEqual(self.ledger()[-1]["output_tokens"], 11)
-        os.utime(stamp, (old, old))
-        os.utime(self.transcript, (time.time() - 60, time.time() - 60))
+        self.age_stamp(su.STAMP_MAX_AGE_S / 86400 + 3)
         su.sweep()  # nothing left now
-        self.assertFalse(stamp.exists())
+        self.assertFalse(su.stamp_path(SESSION).exists())
 
     def test_a_stamp_older_than_the_seen_window_is_deleted_whatever_is_left(self):
         self.hook("Stop")
+        self.age_stamp(su.SEEN_TTL_S / 86400 + 1)
         self.append("m2", output_tokens=11)
-        stamp = su.stamp_path(SESSION)
-        old = time.time() - su.SEEN_TTL_S - 60
-        os.utime(stamp, (old, old))
-        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
         su.sweep()
+        self.assertFalse(su.stamp_path(SESSION).exists())
+
+    def test_a_session_that_keeps_failing_does_not_block_the_others_and_ages_out(self):
+        other = "aaaaaaaa-0000-0000-0000-000000000000"
+        transcript = write_session(self.root, [assistant("o1", "claude-opus-5-5", output_tokens=7)],
+                                   session=other)
+        su.announce(other, str(transcript), "p")
+        self.hook("Stop")
+        self.append("m2", output_tokens=11)
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        real = su.record
+
+        def record(transcript, session_id, *args):
+            if session_id == other:  # sorts first
+                raise OSError("bad session")
+            return real(transcript, session_id, *args)
+        with mock.patch.object(su, "record", side_effect=record):
+            su.sweep()
+        self.assertEqual(self.ledger()[-1]["output_tokens"], 11)  # the other one still got through
+        stamp = su.stamp_path(other)
+        self.assertTrue(stamp.exists())
+        data = json.loads(stamp.read_text())
+        data["born"] = time.time() - su.SEEN_TTL_S - 60  # tried again and again since
+        stamp.write_text(json.dumps(data))
+        with mock.patch.object(su, "record", side_effect=record):
+            su.sweep()
         self.assertFalse(stamp.exists())
 
     def test_sweep_sees_a_subagent_that_kept_writing_after_the_last_recording(self):
@@ -382,32 +407,75 @@ class StopTest(RecordCase):
             self.hook("SessionEnd", cwd="/work/shop/web/modules")
         self.assertEqual({line["project"] for line in self.ledger()}, {"shop"})
 
-    def test_the_same_usage_recorded_twice_has_the_same_ids_and_is_summed_once(self):
-        self.hook("SessionEnd")
-        first = self.ledger()
-        (self.root / "state" / "seen.json").unlink()  # killed before seen.json was saved
+    def test_a_hook_killed_after_the_ledger_is_completed_not_repeated(self):
+        real = su._write_json
+
+        def die_on_seen(path, data):
+            if Path(path).name == "seen.json":
+                raise OSError("killed")
+            real(path, data)
+        with mock.patch.object(su, "_write_json", side_effect=die_on_seen):
+            self.hook("Stop")
+        self.assertEqual(len(self.ledger()), 2)  # appended, seen.json not saved
+        self.append("m2", output_tokens=30)  # the session goes on
         self.hook("SessionEnd")
         lines = self.ledger()
-        self.assertEqual(len(lines), 2 * len(first))
-        self.assertEqual([line["id"] for line in lines[:len(first)]],
-                         [line["id"] for line in lines[len(first):]])
-        self.assertEqual(len({line["id"] for line in lines}), len(first))
-        once = sum(line["cost_usd"] for line in first)
-        self.assertAlmostEqual(su.ledger_summary(7)["total_cost_usd"], once)
+        self.assertEqual(sum(line["output_tokens"] for line in lines if line["agent"] == "main"), 10 + 30)
+        self.assertEqual(len(lines), 3)
+        self.assertFalse((self.root / "state" / "pending.json").exists())
+        self.assertAlmostEqual(su.ledger_summary(7)["total_cost_usd"],
+                               sum(line["cost_usd"] for line in lines))
 
-    def test_later_usage_of_the_same_size_gets_another_id(self):
-        self.append("m2", output_tokens=10)
+    def test_a_hook_killed_before_the_ledger_is_completed_by_the_next_one(self):
+        with mock.patch.object(su, "apply", side_effect=OSError("killed")):
+            self.hook("Stop")
+        self.assertEqual(self.ledger(), [])
+        self.assertTrue((self.root / "state" / "pending.json").exists())
         self.hook("SessionEnd")
-        self.append("m3", output_tokens=10)
+        self.assertEqual(len(self.ledger()), 2)
+        self.assertFalse((self.root / "state" / "pending.json").exists())
+
+    def test_a_torn_append_is_cut_back_before_the_journal_is_replayed(self):
+        with mock.patch.object(su, "apply", side_effect=OSError("killed")):
+            self.hook("Stop")
+        ledger = self.root / "state" / "ledger.jsonl"
+        ledger.write_text('{"half a li')  # the append that was under way
+        journal = json.loads((self.root / "state" / "pending.json").read_text())
+        journal["ledger_size"] = 0
+        (self.root / "state" / "pending.json").write_text(json.dumps(journal))
         self.hook("SessionEnd")
-        ids = [line["id"] for line in self.ledger()]
-        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_a_corrupt_journal_is_dropped_and_recording_goes_on(self):
+        state = self.root / "state"
+        state.mkdir()
+        (state / "pending.json").write_text("{not json")
+        self.hook("SessionEnd")
+        self.assertEqual(len(self.ledger()), 2)
+        self.assertFalse((state / "pending.json").exists())
 
     def test_sweep_stops_at_its_time_budget(self):
         self.hook("Stop")
         self.append("m2", output_tokens=11)
         os.utime(self.transcript, (time.time() + 5, time.time() + 5))
         su.sweep(budget_s=0)
+        self.assertEqual(len(self.ledger()), 2)
+
+
+class LockTest(RecordCase):
+    def test_session_end_gives_up_on_a_held_lock_quickly_and_the_sweep_records_it_later(self):
+        su.announce(SESSION, str(self.transcript), "my-project")
+        with mock.patch.object(su, "SESSION_END_LOCK_WAIT_S", 0.05), \
+                mock.patch.object(su, "LOCK_WAIT_S", 5.0):
+            with su.locked() as held:
+                self.assertTrue(held.held)
+                started = time.monotonic()
+                self.hook("SessionEnd")
+                self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual(self.ledger(), [])
+        self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000",
+                  transcript=self.root / "other.jsonl")
+        self.assertEqual({line["session_id"] for line in self.ledger()}, {SESSION})
         self.assertEqual(len(self.ledger()), 2)
 
 
@@ -427,16 +495,24 @@ class FailureTest(RecordCase):
                 self.hook("Stop")
         self.assertEqual(len(calls), 1)
 
-    def test_a_failing_recording_costs_one_attempt_per_session_start_not_one_per_pending_session(self):
+    def test_a_failing_session_in_the_sweep_does_not_keep_the_others_from_being_recorded(self):
+        sessions = []
         for n in range(3):
             session = f"bbbbbbbb-0000-0000-0000-00000000000{n}"
             transcript = write_session(self.root, [assistant(f"x{n}", "claude-opus-5-5", output_tokens=5)],
                                        session=session)
             su.announce(session, str(transcript), "p")
-        calls, patch = self.failing()
-        with patch:
+            sessions.append(session)
+        real = su.record
+
+        def record(transcript, session_id, *args):
+            if session_id == sessions[0]:
+                raise OSError("disk full")
+            return real(transcript, session_id, *args)
+        with mock.patch.object(su, "record", side_effect=record):
             su.sweep()
-        self.assertEqual(len(calls), 1)
+        self.assertEqual({line["session_id"] for line in self.ledger()}, set(sessions[1:]))
+
 
 
 class ReportTest(RecordCase):

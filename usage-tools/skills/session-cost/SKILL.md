@@ -52,9 +52,9 @@ Cost and tokens per day and per agent over the last N days of the ledger
 - **`summary` days are UTC days**, so work done just after local midnight may sit on the day before.
 - **A session in progress is partial**: the report reads the transcript as it is now.
 - The ledger records a message once, even when a session is resumed or forked; the report always
-  counts the whole transcript of the session it is asked about. Every ledger line has an `id`; a
-  line written twice (a hook killed half way) has the same id both times, and `summary`
-  counts it once. Anyone reading the ledger directly should drop repeated ids too.
+  counts the whole transcript of the session it is asked about. A hook killed half way is
+  completed by the next one (through `pending.json` in the state directory), so no line is
+  written twice.
 - **`SessionEnd` is best effort**: Claude Code may give it little time while it shuts down, so it
   only tries briefly, and whatever it missed is recorded by the next `SessionStart`.
 - **`project`** is the base name of the project root (`CLAUDE_PROJECT_DIR`), not of the directory

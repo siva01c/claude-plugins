@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import functools
 import glob
-import hashlib
 import json
 import math
 import os
@@ -51,7 +50,6 @@ PRICES_FILE = HERE / "model-prices.json"
 TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
               "cache_creation_input_tokens")
 ALL_KEYS = (*TOKEN_KEYS, "cache_write_1h_tokens")
-LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 DATED_RE = re.compile(r"-\d{8}$")
 SEEN_TTL_S = 30 * 86400
 LOCK_WAIT_S = 3.0
@@ -321,24 +319,9 @@ class locked:
 
 # --- recording ----------------------------------------------------------------------------------
 
-def line_id(session_id: str, day: str, row: dict, messages: list[dict]) -> str:
-    """A name for a ledger line that is the same when the same messages are recorded again.
-
-    A hook killed between the ledger and seen.json records the same usage twice; readers drop the
-    repeat by this id.
-    """
-    key = [session_id, day, row["agent"], row["agent_id"], row["model"], row["speed"],
-           sorted([m["id"], *(m[k] for k in ALL_KEYS)] for m in messages
-                  if (m["agent"], m["agent_id"], m["model"], m["speed"])
-                  == (row["agent"], row["agent_id"], row["model"], row["speed"]))]
-    return hashlib.sha1(json.dumps(key).encode()).hexdigest()[:16]
-
-
-def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float,
-                 messages: list[dict]) -> list[dict]:
+def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float) -> list[dict]:
     at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return [{"id": line_id(session_id, at[:10], r, messages), "at": at, "session_id": session_id,
-             "project": project, "agent": r["agent"],
+    return [{"at": at, "session_id": session_id, "project": project, "agent": r["agent"],
              "agent_type": r["agent_type"], "agent_id": r["agent_id"], "model": r["model"],
              "speed": r["speed"], **{k: r[k] for k in ALL_KEYS}, "total_tokens": r["total_tokens"],
              "cost_usd": r["cost_usd"] or 0.0, "priced": r["cost_usd"] is not None}
@@ -348,8 +331,9 @@ def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float,
 def record(transcript: Path, session_id: str, project: str, prices: dict) -> int:
     """Record the messages not recorded before (any session). Returns the number of lines written.
 
-    Call with the lock held. Killed between the ledger and seen.json, the same lines are written
-    again by the next hook: each has an `id` that is the same then, and `summary` counts an id once.
+    Call with the lock held. The lines and the seen.json update are committed together through
+    a journal (see `commit`), so a hook killed half way is completed by the next one, never
+    recorded twice.
 
     seen.json keeps, per message id, the usage already recorded ({"t": when, "u": [ALL_KEYS]}).
     A message read while it was still being written is recorded again later with only what it
@@ -359,9 +343,9 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
     A line's `at` is the time of its messages, one line per UTC day they were written on.
     """
     now = time.time()
-    seen_path = state_dir() / "seen.json"
+    recover()
     seen = {}
-    for k, v in _read_json(seen_path).items():
+    for k, v in _read_json(state_dir() / "seen.json").items():
         if (isinstance(v, dict) and isinstance(v.get("t"), (int, float))
                 and now - v["t"] < SEEN_TTL_S and isinstance(v.get("u"), list)
                 and len(v["u"]) == len(ALL_KEYS)):
@@ -383,16 +367,56 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
     lines = []
     for _, new in sorted(days.items()):
         rows = [r for r in aggregate(new, prices) if r["total_tokens"]]
-        lines += ledger_lines(rows, session_id, project, max(m["ts"] for m in new), new)
+        lines += ledger_lines(rows, session_id, project, max(m["ts"] for m in new))
     if not lines:
         return 0
+    commit(lines, {msg_id: {"t": now, "u": usage} for msg_id, usage in totals.items()}, seen)
+    return len(lines)
+
+
+def commit(lines: list[dict], seen_update: dict, seen: dict) -> None:
+    """Append `lines` to the ledger and merge `seen_update` into seen.json, all or nothing.
+
+    Two files cannot change in one step, so the intent goes to pending.json first, with the size
+    the ledger has now. `apply` is repeatable: it cuts the ledger back to that size before it
+    appends, so a run killed at any point is finished by `recover` with every line there once.
+    """
+    ledger = state_dir() / "ledger.jsonl"
+    journal = {"ledger_size": ledger.stat().st_size if ledger.exists() else 0,
+               "lines": lines, "seen": seen_update}
+    _write_json(pending_path(), journal)
+    apply(journal, seen)
+    pending_path().unlink()
+
+
+def apply(journal: dict, seen: dict) -> None:
     ledger = state_dir() / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with open(ledger, "a", encoding="utf-8") as fh:
-        fh.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
-    seen.update({msg_id: {"t": now, "u": usage} for msg_id, usage in totals.items()})
-    _write_json(seen_path, seen)
-    return len(lines)
+    ledger.touch()
+    with open(ledger, "r+b") as fh:
+        if fh.seek(0, os.SEEK_END) > journal["ledger_size"]:
+            fh.truncate(journal["ledger_size"])  # a half-done append of this journal
+        fh.seek(0, os.SEEK_END)
+        fh.write("".join(json.dumps(line, ensure_ascii=False) + "\n"
+                         for line in journal["lines"]).encode("utf-8"))
+    seen.update(journal["seen"])
+    _write_json(state_dir() / "seen.json", seen)
+
+
+def pending_path() -> Path:
+    return state_dir() / "pending.json"
+
+
+def recover() -> None:
+    """Finish what a killed `commit` left behind. Call with the lock held."""
+    path = pending_path()
+    if not path.exists():
+        return
+    journal = _read_json(path)
+    if isinstance(journal.get("lines"), list) and isinstance(journal.get("seen"), dict) \
+            and isinstance(journal.get("ledger_size"), int):
+        apply(journal, _read_json(state_dir() / "seen.json"))
+    path.unlink()
 
 
 def stamp_path(session_id: str) -> Path:
@@ -414,7 +438,10 @@ def announce(session_id: str, transcript: str, project: str) -> None:
     The transcript may not exist yet. The times of an earlier stamp (a resumed session) are kept.
     """
     path = stamp_path(session_id)
-    _write_json(path, {"at": 0, **_read_json(path), "transcript": transcript, "project": project})
+    stamp = {"at": 0, **_read_json(path), "transcript": transcript, "project": project}
+    if not stamp["at"]:
+        stamp.setdefault("born", time.time())  # a session that never recorded ages from its start
+    _write_json(path, stamp)
 
 
 def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
@@ -457,10 +484,11 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     Takes the lock once and stops after `budget_s` seconds, so the hook stays within its timeout;
     what is left waits for the next SessionStart. A stamp older than `max_age_s` is deleted once
     nothing is left to record for it (or its transcript is gone), and in any case when it is older
-    than the seen window, because `record` skips messages that old anyway. The first failed
-    recording ends the sweep, so a persistent fault (a full disk) costs one attempt per
-    SessionStart, not one per pending session. The `current` session goes last: if it is a fork, the history it copied belongs to
-    the session that wrote it.
+    than the seen window, because `record` skips messages that old anyway. A stamp is as old as
+    its last successful recording (else its start), not as its file: a session that keeps failing
+    is retried on every sweep and still ages out. A session that fails does not stop the others.
+    The `current` session goes last: if it is a fork, the history it copied belongs to the
+    session that wrote it.
     """
     deadline = time.monotonic() + budget_s
     now = time.time()
@@ -469,8 +497,8 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     todo = []
     for path in sorted(state_dir().glob("*.stamp"), key=lambda p: (p.stem == current, p)):
         try:
-            age = now - path.stat().st_mtime
             stamp = _read_json(path)
+            age = now - (float(stamp.get("at") or stamp.get("born") or 0) or path.stat().st_mtime)
             transcript = Path(str(stamp.get("transcript") or ""))
             pending = transcript.is_file() and last_written(transcript) > float(stamp.get("at", 0))
             if age > SEEN_TTL_S or (age > max_age_s and not pending):
@@ -496,7 +524,6 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
                                    str(stamp.get("project") or ""), prices)
                 except Exception as exc:  # noqa: BLE001
                     print(f"usage-tools: sweep {path.name}: {exc}", file=sys.stderr)
-                    break
     except Exception as exc:  # noqa: BLE001
         print(f"usage-tools: sweep: {exc}", file=sys.stderr)
 
@@ -591,7 +618,6 @@ def ledger_summary(days: int, now: float | None = None) -> dict:
     by_day: dict[str, dict] = {}
     by_agent: dict[str, float] = {}
     unpriced: set[str] = set()
-    counted: set[str] = set()
     total = 0.0
     try:
         fh = open(state_dir() / "ledger.jsonl", encoding="utf-8")
@@ -609,10 +635,6 @@ def ledger_summary(days: int, now: float | None = None) -> dict:
             day = str(line.get("at", ""))[:10]
             if day < cutoff:
                 continue
-            if line.get("id"):  # a line written twice (see `record`) counts once
-                if line["id"] in counted:
-                    continue
-                counted.add(line["id"])
             cost = float(line.get("cost_usd") or 0.0)
             d = by_day.setdefault(day, {"cost_usd": 0.0, "total_tokens": 0})
             d["cost_usd"] += cost
