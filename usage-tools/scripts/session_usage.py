@@ -29,7 +29,9 @@ exits 0.
 from __future__ import annotations
 
 import argparse
+import functools
 import glob
+import hashlib
 import json
 import math
 import os
@@ -56,6 +58,11 @@ LABEL_RE = re.compile(r"[^A-Za-z0-9._-]")
 DATED_RE = re.compile(r"-\d{8}$")
 SEEN_TTL_S = 30 * 86400
 LOCK_WAIT_S = 3.0
+# SessionEnd runs while Claude Code is shutting down and may get far less than the hook's 10 s,
+# so it only tries briefly; what it could not record is left to the next SessionStart sweep.
+SESSION_END_LOCK_WAIT_S = 0.5
+SESSION_END_LOKI_TIMEOUT_S = 0.5
+LOKI_TIMEOUT_S = 2.0
 SWEEP_BUDGET_S = 6.0  # well under the hook's 10 s timeout
 STAMP_MAX_AGE_S = 7 * 86400
 DEFAULT_INTERVAL_S = 120.0
@@ -111,9 +118,20 @@ def cost_usd(model: str, usage: dict, prices: dict) -> float | None:
     total = (usage.get("input_tokens", 0) * price["input"]
              + usage.get("output_tokens", 0) * price["output"]
              + usage.get("cache_read_input_tokens", 0) * price["cache_read"]
-             + five_min * price["input"] * prices.get("cache_write_5m_x", 1.25)
-             + one_hour * price["input"] * prices.get("cache_write_1h_x", 2.0))
+             + five_min * price["input"] * _multiplier(prices, "cache_write_5m_x")
+             + one_hour * price["input"] * _multiplier(prices, "cache_write_1h_x"))
     return total * 1e-6
+
+
+@functools.lru_cache(maxsize=1)
+def _shipped_prices() -> dict:
+    return load_prices(PRICES_FILE)
+
+
+def _multiplier(prices: dict, key: str) -> float:
+    """A cache-write multiplier; a custom price file that omits it gets the shipped file's value."""
+    value = prices.get(key)
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else _shipped_prices()[key]
 
 
 def _int(value: object) -> int:
@@ -308,9 +326,24 @@ class locked:
 
 # --- recording ----------------------------------------------------------------------------------
 
-def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float) -> list[dict]:
+def line_id(session_id: str, day: str, row: dict, messages: list[dict]) -> str:
+    """A name for a ledger line that is the same when the same messages are recorded again.
+
+    A hook killed between the ledger and seen.json (or a Loki push whose answer was lost) records
+    the same usage twice; readers drop the repeat by this id.
+    """
+    key = [session_id, day, row["agent"], row["agent_id"], row["model"], row["speed"],
+           sorted([m["id"], *(m[k] for k in ALL_KEYS)] for m in messages
+                  if (m["agent"], m["agent_id"], m["model"], m["speed"])
+                  == (row["agent"], row["agent_id"], row["model"], row["speed"]))]
+    return hashlib.sha1(json.dumps(key).encode()).hexdigest()[:16]
+
+
+def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float,
+                 messages: list[dict]) -> list[dict]:
     at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return [{"at": at, "session_id": session_id, "project": project, "agent": r["agent"],
+    return [{"id": line_id(session_id, at[:10], r, messages), "at": at, "session_id": session_id,
+             "project": project, "agent": r["agent"],
              "agent_type": r["agent_type"], "agent_id": r["agent_id"], "model": r["model"],
              "speed": r["speed"], **{k: r[k] for k in ALL_KEYS}, "total_tokens": r["total_tokens"],
              "cost_usd": r["cost_usd"] or 0.0, "priced": r["cost_usd"] is not None}
@@ -326,17 +359,20 @@ def loki_streams(lines: list[dict], ts_ns: int) -> list[dict]:
     return streams
 
 
-def post_json(url: str, payload: object, timeout: float = 2) -> None:
+def post_json(url: str, payload: object, timeout: float = LOKI_TIMEOUT_S) -> None:
     req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
     urllib.request.urlopen(req, timeout=timeout).close()
 
 
-def record(transcript: Path, session_id: str, project: str, prices: dict) -> int:
+def record(transcript: Path, session_id: str, project: str, prices: dict,
+           loki_timeout: float = LOKI_TIMEOUT_S) -> int:
     """Record the messages not recorded before (any session). Returns the number of lines written.
 
     Call with the lock held. Loki goes first: if it is configured and fails, nothing is written
     and the ids stay unrecorded, so the next hook retries without a duplicate in the ledger.
+    Killed between the ledger and seen.json, or a push whose answer got lost, the same lines are
+    written again: each has an `id` that is the same then, and `summary` counts an id once.
 
     seen.json keeps, per message id, the usage already recorded ({"t": when, "u": [ALL_KEYS]}).
     A message read while it was still being written is recorded again later with only what it
@@ -371,12 +407,13 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
     lines = []
     for _, new in sorted(days.items()):
         rows = [r for r in aggregate(new, prices) if r["total_tokens"]]
-        lines += ledger_lines(rows, session_id, project, max(m["ts"] for m in new))
+        lines += ledger_lines(rows, session_id, project, max(m["ts"] for m in new), new)
     if not lines:
         return 0
     url = os.environ.get("CLAUDE_USAGE_LOKI_URL", "")
     if url:
-        post_json(f"{url.rstrip('/')}/loki/api/v1/push", {"streams": loki_streams(lines, time.time_ns())})
+        post_json(f"{url.rstrip('/')}/loki/api/v1/push", {"streams": loki_streams(lines, time.time_ns())},
+                  timeout=loki_timeout)
     ledger = state_dir() / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger, "a", encoding="utf-8") as fh:
@@ -420,15 +457,28 @@ def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
     last_try = float(stamp.get("tried", stamp.get("at", 0)))
     if event == "Stop" and time.time() - last_try < stop_interval():
         return
-    with locked(wait=LOCK_WAIT_S if event != "Stop" else 0.0) as lock:
+    ending = event == "SessionEnd"
+    wait = 0.0 if event == "Stop" else SESSION_END_LOCK_WAIT_S if ending else LOCK_WAIT_S
+    with locked(wait=wait) as lock:
         if not lock.held:
             return
-        started = time.time()
-        stamp = {"at": float(_read_json(path).get("at", 0)), "tried": started,
-                 "transcript": str(transcript), "project": project}
-        _write_json(path, stamp)
-        record(transcript, session_id, project, load_prices())
-        _write_json(path, {**stamp, "at": started})
+        record_stamped(path, transcript, session_id, project, load_prices(),
+                       SESSION_END_LOKI_TIMEOUT_S if ending else LOKI_TIMEOUT_S)
+
+
+def record_stamped(path: Path, transcript: Path, session_id: str, project: str, prices: dict,
+                   loki_timeout: float = LOKI_TIMEOUT_S) -> None:
+    """Record one session and keep its stamp: `tried` before the attempt, `at` once it succeeded.
+
+    Call with the lock held. An attempt that raises leaves `at` as it was, so `sweep` still sees
+    what is left to record.
+    """
+    started = time.time()
+    stamp = {"at": 0, **_read_json(path), "tried": started,
+             "transcript": str(transcript), "project": project}
+    _write_json(path, stamp)
+    record(transcript, session_id, project, prices, loki_timeout)
+    _write_json(path, {**stamp, "at": started})
 
 
 def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
@@ -436,9 +486,12 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     """Record the rest of earlier sessions that ended without a SessionEnd (a crash).
 
     Takes the lock once and stops after `budget_s` seconds, so the hook stays within its timeout;
-    what is left waits for the next SessionStart. Stamps older than `max_age_s` are deleted.
-    The `current` session goes last: if it is a fork, the history it copied belongs to the
-    session that wrote it.
+    what is left waits for the next SessionStart. A stamp older than `max_age_s` is deleted once
+    nothing is left to record for it (or its transcript is gone), and in any case when it is older
+    than the seen window, because `record` skips messages that old anyway. The first failed
+    recording ends the sweep: a dead Loki then costs one timeout per SessionStart, not one per
+    session. The `current` session goes last: if it is a fork, the history it copied belongs to
+    the session that wrote it.
     """
     deadline = time.monotonic() + budget_s
     now = time.time()
@@ -447,14 +500,14 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     todo = []
     for path in sorted(state_dir().glob("*.stamp"), key=lambda p: (p.stem == current, p)):
         try:
-            if now - path.stat().st_mtime > max_age_s:
-                path.unlink()
-                continue
+            age = now - path.stat().st_mtime
             stamp = _read_json(path)
             transcript = Path(str(stamp.get("transcript") or ""))
-            if not transcript.is_file():
+            pending = transcript.is_file() and last_written(transcript) > float(stamp.get("at", 0))
+            if age > SEEN_TTL_S or (age > max_age_s and not pending):
+                path.unlink()
                 continue
-            if last_written(transcript) <= float(stamp.get("at", 0)):
+            if not pending:
                 continue  # nothing written since the last recording
             todo.append((path, stamp, transcript))
         except (OSError, ValueError, TypeError) as exc:
@@ -470,12 +523,11 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
                 if time.monotonic() >= deadline:
                     break
                 try:
-                    started = time.time()
-                    record(transcript, path.name.removesuffix(".stamp"),
-                           str(stamp.get("project") or ""), prices)
-                    _write_json(path, {**stamp, "at": started})
+                    record_stamped(path, transcript, path.name.removesuffix(".stamp"),
+                                   str(stamp.get("project") or ""), prices)
                 except Exception as exc:  # noqa: BLE001
                     print(f"usage-tools: sweep {path.name}: {exc}", file=sys.stderr)
+                    break
     except Exception as exc:  # noqa: BLE001
         print(f"usage-tools: sweep: {exc}", file=sys.stderr)
 
@@ -486,7 +538,8 @@ def hook() -> int:
         name = str(event.get("hook_event_name") or "SessionEnd")
         session_id = str(event.get("session_id") or "")
         transcript = Path(str(event.get("transcript_path") or ""))
-        project = Path(str(event.get("cwd") or "")).name
+        # The project root, not the cwd: the cwd follows every `cd` and would split one session.
+        project = Path(os.environ.get("CLAUDE_PROJECT_DIR") or str(event.get("cwd") or "")).name
         if name == "SessionStart":
             if session_id and event.get("transcript_path"):
                 announce(session_id, str(transcript), project)
@@ -560,11 +613,16 @@ def report(args: argparse.Namespace) -> int:
 
 
 def ledger_summary(days: int, now: float | None = None) -> dict:
-    """Cost per day and per agent type over the last `days` calendar days (today included)."""
+    """Cost per day and per agent type over the last `days` calendar days (today included).
+
+    Days are UTC days, and the cost is the one written when the usage was recorded: a price added
+    later applies only to usage recorded after it.
+    """
     cutoff = datetime.fromtimestamp((now or time.time()) - max(days - 1, 0) * 86400, timezone.utc).strftime("%Y-%m-%d")
     by_day: dict[str, dict] = {}
     by_agent: dict[str, float] = {}
     unpriced: set[str] = set()
+    counted: set[str] = set()
     total = 0.0
     try:
         fh = open(state_dir() / "ledger.jsonl", encoding="utf-8")
@@ -577,9 +635,15 @@ def ledger_summary(days: int, now: float | None = None) -> dict:
                 line = json.loads(raw)
             except ValueError:
                 continue
+            if not isinstance(line, dict):
+                continue
             day = str(line.get("at", ""))[:10]
             if day < cutoff:
                 continue
+            if line.get("id"):  # a line written twice (see `record`) counts once
+                if line["id"] in counted:
+                    continue
+                counted.add(line["id"])
             cost = float(line.get("cost_usd") or 0.0)
             d = by_day.setdefault(day, {"cost_usd": 0.0, "total_tokens": 0})
             d["cost_usd"] += cost
@@ -599,7 +663,7 @@ def summary_cmd(args: argparse.Namespace) -> int:
         json.dump(data, sys.stdout, indent=2)
         print()
         return 0
-    print(f"Last {data['days']} days: {data['total_cost_usd']:.2f} USD (API-equivalent)"
+    print(f"Last {data['days']} days (UTC): {data['total_cost_usd']:.2f} USD (API-equivalent)"
           + unpriced_note(data["unpriced_models"]))
     for day, d in data["by_day"].items():
         print(f"  {day}  {d['cost_usd']:8.2f} USD  {format_tokens(d['total_tokens'])} tokens")

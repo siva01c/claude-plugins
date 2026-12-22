@@ -46,10 +46,20 @@ Cost and tokens per day and per agent over the last N days of the ledger
 - **A subagent is its own line**, keyed by its type (`subagent:Explore`) and id. A subagent
   running on a cheaper model shows that model's price.
 - **`no price for <model>`** means the model is missing from `model-prices.json`: its tokens are
-  counted, its cost is 0. Add it, or point `CLAUDE_USAGE_PRICES` at your own copy.
+  counted, its cost is 0. Add it, or point `CLAUDE_USAGE_PRICES` at your own copy. A price added
+  later applies to usage recorded after it; lines already in the ledger keep the cost they were
+  written with.
+- **`summary` days are UTC days**, so work done just after local midnight may sit on the day before.
 - **A session in progress is partial**: the report reads the transcript as it is now.
 - The ledger records a message once, even when a session is resumed or forked; the report always
-  counts the whole transcript of the session it is asked about.
+  counts the whole transcript of the session it is asked about. Every ledger line has an `id`; a
+  line written twice (a hook killed half way, a Loki push whose answer was lost) has the same id
+  both times, and `summary` counts it once. Anyone reading the ledger or Loki directly should
+  drop repeated ids too.
+- **`SessionEnd` is best effort**: Claude Code may give it little time while it shuts down, so it
+  only tries briefly, and whatever it missed is recorded by the next `SessionStart`.
+- **`project`** is the base name of the project root (`CLAUDE_PROJECT_DIR`), not of the directory
+  the session `cd`-ed into.
 
 ## Settings
 

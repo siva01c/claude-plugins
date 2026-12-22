@@ -49,6 +49,7 @@ class TempCase(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("CLAUDE_USAGE_LOKI_URL", None)
+        os.environ.pop("CLAUDE_PROJECT_DIR", None)
 
 
 class ParseTest(TempCase):
@@ -142,6 +143,13 @@ class CostTest(unittest.TestCase):
     def test_a_fast_message_of_a_model_without_fast_rates_costs_the_standard_price(self):
         usage = {"output_tokens": 1_000_000, "speed": "fast"}
         self.assertAlmostEqual(su.cost_usd("claude-opus-5-5", usage, PRICES), 20.0)
+
+    def test_a_price_file_without_cache_write_multipliers_gets_the_shipped_ones(self):
+        own = {"models": PRICES["models"]}
+        usage = {"cache_creation_input_tokens": 1_000_000, "cache_write_1h_tokens": 1_000_000}
+        shipped = su.load_prices()
+        expected = 4.0 * shipped["cache_write_1h_x"]
+        self.assertAlmostEqual(su.cost_usd("claude-opus-5-5", usage, own), expected)
 
     def test_own_price_file_overrides_the_shipped_one(self):
         own = Path(tempfile.mkdtemp()) / "p.json"
@@ -302,6 +310,30 @@ class StopTest(RecordCase):
         su.sweep()
         self.assertFalse(stamp.exists())
 
+    def test_a_stale_stamp_with_usage_left_is_recorded_before_it_is_deleted(self):
+        self.hook("Stop")
+        self.append("m2", output_tokens=11)
+        stamp = su.stamp_path(SESSION)
+        old = time.time() - su.STAMP_MAX_AGE_S - 3 * 86400
+        os.utime(stamp, (old, old))
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        su.sweep()
+        self.assertEqual(self.ledger()[-1]["output_tokens"], 11)
+        os.utime(stamp, (old, old))
+        os.utime(self.transcript, (time.time() - 60, time.time() - 60))
+        su.sweep()  # nothing left now
+        self.assertFalse(stamp.exists())
+
+    def test_a_stamp_older_than_the_seen_window_is_deleted_whatever_is_left(self):
+        self.hook("Stop")
+        self.append("m2", output_tokens=11)
+        stamp = su.stamp_path(SESSION)
+        old = time.time() - su.SEEN_TTL_S - 60
+        os.utime(stamp, (old, old))
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        su.sweep()
+        self.assertFalse(stamp.exists())
+
     def test_sweep_sees_a_subagent_that_kept_writing_after_the_last_recording(self):
         self.hook("Stop")
         sub = self.root / SESSION / "subagents" / "agent-a1.jsonl"
@@ -346,6 +378,32 @@ class StopTest(RecordCase):
             self.hook("Stop")
         self.assertEqual(len(self.ledger()), 2)
 
+    def test_the_project_is_the_project_root_not_the_directory_the_session_moved_to(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": "/work/shop"}):
+            self.hook("SessionEnd", cwd="/work/shop/web/modules")
+        self.assertEqual({line["project"] for line in self.ledger()}, {"shop"})
+
+    def test_the_same_usage_recorded_twice_has_the_same_ids_and_is_summed_once(self):
+        self.hook("SessionEnd")
+        first = self.ledger()
+        (self.root / "state" / "seen.json").unlink()  # killed before seen.json was saved
+        self.hook("SessionEnd")
+        lines = self.ledger()
+        self.assertEqual(len(lines), 2 * len(first))
+        self.assertEqual([line["id"] for line in lines[:len(first)]],
+                         [line["id"] for line in lines[len(first):]])
+        self.assertEqual(len({line["id"] for line in lines}), len(first))
+        once = sum(line["cost_usd"] for line in first)
+        self.assertAlmostEqual(su.ledger_summary(7)["total_cost_usd"], once)
+
+    def test_later_usage_of_the_same_size_gets_another_id(self):
+        self.append("m2", output_tokens=10)
+        self.hook("SessionEnd")
+        self.append("m3", output_tokens=10)
+        self.hook("SessionEnd")
+        ids = [line["id"] for line in self.ledger()]
+        self.assertEqual(len(ids), len(set(ids)))
+
     def test_sweep_stops_at_its_time_budget(self):
         self.hook("Stop")
         self.append("m2", output_tokens=11)
@@ -380,6 +438,31 @@ class LokiTest(RecordCase):
         with mock.patch.object(su, "post_json"):
             self.hook("SessionEnd")
         self.assertEqual(len(self.ledger()), 2)
+
+    def test_session_end_gives_loki_less_time_than_a_stop(self):
+        with mock.patch.object(su, "post_json") as post:
+            self.hook("SessionEnd")
+        self.assertEqual(post.call_args.kwargs["timeout"], su.SESSION_END_LOKI_TIMEOUT_S)
+        self.append("m2", output_tokens=1)
+        with mock.patch.object(su, "post_json") as post, \
+                mock.patch.dict(os.environ, {"CLAUDE_USAGE_INTERVAL_S": "0"}):
+            self.hook("Stop")
+        self.assertEqual(post.call_args.kwargs["timeout"], su.LOKI_TIMEOUT_S)
+
+    def test_a_dead_loki_costs_one_timeout_per_session_start_not_one_per_pending_session(self):
+        for n in range(3):
+            session = f"bbbbbbbb-0000-0000-0000-00000000000{n}"
+            transcript = write_session(self.root, [assistant(f"x{n}", "claude-opus-5-5", output_tokens=5)],
+                                       session=session)
+            su.announce(session, str(transcript), "p")
+        calls = []
+
+        def down(*args, **kwargs):
+            calls.append(1)
+            raise OSError("down")
+        with mock.patch.object(su, "post_json", side_effect=down):
+            su.sweep()
+        self.assertEqual(len(calls), 1)
 
     def test_a_dead_loki_costs_one_attempt_per_interval_not_one_per_turn(self):
         calls = []
