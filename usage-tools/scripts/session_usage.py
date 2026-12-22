@@ -312,7 +312,7 @@ def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float) -> 
     at = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return [{"at": at, "session_id": session_id, "project": project, "agent": r["agent"],
              "agent_type": r["agent_type"], "agent_id": r["agent_id"], "model": r["model"],
-             "speed": r["speed"], **{k: r[k] for k in TOKEN_KEYS}, "total_tokens": r["total_tokens"],
+             "speed": r["speed"], **{k: r[k] for k in ALL_KEYS}, "total_tokens": r["total_tokens"],
              "cost_usd": r["cost_usd"] or 0.0, "priced": r["cost_usd"] is not None}
             for r in rows]
 
@@ -320,7 +320,7 @@ def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float) -> 
 def loki_streams(lines: list[dict], ts_ns: int) -> list[dict]:
     streams = []
     for line in lines:
-        labels = {"service": "claude-code", "event_type": "agent_usage", "source_kind": "interactive",
+        labels = {"service": "claude-code", "event_type": "agent_usage",
                   "model": LABEL_RE.sub("-", line["model"])[:80]}
         streams.append({"stream": labels, "values": [[str(ts_ns), json.dumps(line, ensure_ascii=False)]]})
     return streams
@@ -350,11 +350,9 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
     seen_path = state_dir() / "seen.json"
     seen = {}
     for k, v in _read_json(seen_path).items():
-        if isinstance(v, (int, float)) and now - v < SEEN_TTL_S:
-            seen[k] = v  # recorded by an earlier version: whole message, no growth tracked
-        elif (isinstance(v, dict) and isinstance(v.get("t"), (int, float))
-              and now - v["t"] < SEEN_TTL_S and isinstance(v.get("u"), list)
-              and len(v["u"]) == len(ALL_KEYS)):
+        if (isinstance(v, dict) and isinstance(v.get("t"), (int, float))
+                and now - v["t"] < SEEN_TTL_S and isinstance(v.get("u"), list)
+                and len(v["u"]) == len(ALL_KEYS)):
             seen[k] = v
     days: dict[int, list[dict]] = {}  # UTC day number → the unrecorded messages of that day
     totals = {}
@@ -362,8 +360,6 @@ def record(transcript: Path, session_id: str, project: str, prices: dict) -> int
         if m.get("ts") and now - m["ts"] >= SEEN_TTL_S:
             continue
         done = seen.get(m["id"])
-        if isinstance(done, (int, float)):
-            continue
         done_u = [_int(x) for x in done["u"]] if done else [0] * len(ALL_KEYS)
         delta = {k: max(m[k] - d, 0) for k, d in zip(ALL_KEYS, done_u)}
         if not any(delta.values()):
@@ -564,8 +560,8 @@ def report(args: argparse.Namespace) -> int:
 
 
 def ledger_summary(days: int, now: float | None = None) -> dict:
-    """Cost per day and per agent type over the last `days` days of the ledger."""
-    cutoff = datetime.fromtimestamp((now or time.time()) - days * 86400, timezone.utc).strftime("%Y-%m-%d")
+    """Cost per day and per agent type over the last `days` calendar days (today included)."""
+    cutoff = datetime.fromtimestamp((now or time.time()) - max(days - 1, 0) * 86400, timezone.utc).strftime("%Y-%m-%d")
     by_day: dict[str, dict] = {}
     by_agent: dict[str, float] = {}
     unpriced: set[str] = set()

@@ -187,6 +187,13 @@ class LedgerTest(RecordCase):
         self.assertEqual(next(line for line in lines if line["agent_id"] == "a1")["agent"],
                          "subagent:web-fetch")
 
+    def test_the_one_hour_cache_write_is_kept_so_a_line_can_be_repriced_exactly(self):
+        self.append("m2", cache_creation_input_tokens=1000,
+                    cache_creation={"ephemeral_1h_input_tokens": 400})
+        self.hook("SessionEnd")
+        main = next(line for line in self.ledger() if line["agent"] == "main")
+        self.assertEqual((main["cache_creation_input_tokens"], main["cache_write_1h_tokens"]), (1000, 400))
+
     def test_repeat_writes_nothing_and_growth_only_the_new_messages(self):
         self.hook("SessionEnd")
         self.hook("SessionEnd")
@@ -362,6 +369,7 @@ class LokiTest(RecordCase):
         labels = payload["streams"][0]["stream"]
         self.assertEqual(labels["event_type"], "agent_usage")
         self.assertNotIn("agent", labels)
+        self.assertNotIn("source_kind", labels)  # not derivable from a transcript: no guess
         body = json.loads(payload["streams"][0]["values"][0][1])
         self.assertIn("agent", body)
 
@@ -426,6 +434,19 @@ class ReportTest(RecordCase):
             su.main(["x", "summary"])
         self.assertIn("no price for claude-future-9", out.getvalue())
 
+    def test_summary_days_counts_today_and_the_days_before_it_and_no_more(self):
+        state = self.root / "state"
+        state.mkdir()
+        base = {"agent": "main", "model": "claude-opus-5-5", "total_tokens": 1, "cost_usd": 1.0,
+                "priced": True}
+        days = ("2026-12-22", "2026-12-21", "2026-12-20")
+        (state / "ledger.jsonl").write_text(
+            "".join(json.dumps({**base, "at": f"{day}T10:00:00Z"}) + "\n" for day in days))
+        now = su._epoch("2026-12-22T12:00:00Z")
+        self.assertEqual(list(su.ledger_summary(1, now)["by_day"]), ["2026-12-22"])
+        self.assertEqual(list(su.ledger_summary(2, now)["by_day"]), ["2026-12-21", "2026-12-22"])
+        self.assertEqual(len(su.ledger_summary(3, now)["by_day"]), 3)
+
     def test_report_without_a_transcript_fails_clearly(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}), \
                 mock.patch("sys.stderr", io.StringIO()):
@@ -447,7 +468,7 @@ class PluginLayoutTest(unittest.TestCase):
         for path in SCRIPT.parents[1].rglob("*"):
             if path.is_file() and path.suffix in {".py", ".json", ".md"} and "tests" not in path.parts:
                 text = path.read_text(encoding="utf-8")
-                for needle in ("LKV", "localhost:", "/home/", "Redmine"):
+                for needle in ("localhost:", "127.0.0.1", "/home/", "/Users/", "monorepo"):
                     self.assertNotIn(needle, text, f"{needle} in {path.name}")
 
 
