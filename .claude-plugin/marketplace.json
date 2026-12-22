@@ -96,7 +96,7 @@
     {
       "name": "usage-tools",
       "source": "./usage-tools",
-      "description": "Token and API-equivalent cost per agent and subagent of every Claude Code session — hooks keep a local ledger (optional Loki push), a skill and command report the current session",
+      "description": "Token and API-equivalent cost per agent and subagent of every Claude Code session — hooks keep a local ledger, a skill and command report the current session",
       "version": "1.0.0",
       "author": {
         "name": "Ludek Kvapil - siva01"

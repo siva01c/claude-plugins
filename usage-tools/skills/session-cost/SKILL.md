@@ -53,9 +53,8 @@ Cost and tokens per day and per agent over the last N days of the ledger
 - **A session in progress is partial**: the report reads the transcript as it is now.
 - The ledger records a message once, even when a session is resumed or forked; the report always
   counts the whole transcript of the session it is asked about. Every ledger line has an `id`; a
-  line written twice (a hook killed half way, a Loki push whose answer was lost) has the same id
-  both times, and `summary` counts it once. Anyone reading the ledger or Loki directly should
-  drop repeated ids too.
+  line written twice (a hook killed half way) has the same id both times, and `summary`
+  counts it once. Anyone reading the ledger directly should drop repeated ids too.
 - **`SessionEnd` is best effort**: Claude Code may give it little time while it shuts down, so it
   only tries briefly, and whatever it missed is recorded by the next `SessionStart`.
 - **`project`** is the base name of the project root (`CLAUDE_PROJECT_DIR`), not of the directory
@@ -67,5 +66,4 @@ Cost and tokens per day and per agent over the last N days of the ledger
 |---|---|
 | `CLAUDE_USAGE_DIR` | state directory (default `${CLAUDE_CONFIG_DIR:-~/.claude}/usage-tools`) |
 | `CLAUDE_USAGE_PRICES` | your own price file instead of the plugin's |
-| `CLAUDE_USAGE_LOKI_URL` | also push every ledger line to Loki (`event_type=agent_usage`); unset = ledger only |
 | `CLAUDE_USAGE_INTERVAL_S` | seconds between two `Stop` recordings (default 120) |

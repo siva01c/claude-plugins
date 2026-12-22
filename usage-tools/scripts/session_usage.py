@@ -12,8 +12,7 @@ model-prices.json (list prices: on a subscription it is a yardstick, not an invo
     session_usage.py summary [--days N] [--json]  totals from the ledger, per day and agent
 
 `hook` appends one JSON line per day, agent, model and speed to the ledger (ledger.jsonl in the state
-directory) and, when CLAUDE_USAGE_LOKI_URL is set, pushes the same lines to Loki first. Only
-usage not recorded before is written: the ids of recorded messages and the usage recorded for
+directory). Only usage not recorded before is written: the ids of recorded messages and the usage recorded for
 them are kept in seen.json (30 days) across sessions, so a resumed or forked session, whose
 transcript repeats the earlier history, and a repeated hook never count twice, and a message read
 while it was still being written gets the rest recorded later. Stop records at most every
@@ -23,7 +22,6 @@ exits 0.
 
   CLAUDE_USAGE_DIR         state directory (default: ${CLAUDE_CONFIG_DIR:-~/.claude}/usage-tools)
   CLAUDE_USAGE_PRICES      path to your own price file (default: model-prices.json next to this)
-  CLAUDE_USAGE_LOKI_URL    Loki base URL; unset or empty = ledger only
   CLAUDE_USAGE_INTERVAL_S  seconds between two Stop recordings (default 120)
 """
 from __future__ import annotations
@@ -38,7 +36,6 @@ import os
 import re
 import sys
 import time
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,10 +56,8 @@ DATED_RE = re.compile(r"-\d{8}$")
 SEEN_TTL_S = 30 * 86400
 LOCK_WAIT_S = 3.0
 # SessionEnd runs while Claude Code is shutting down and may get far less than the hook's 10 s,
-# so it only tries briefly; what it could not record is left to the next SessionStart sweep.
+# so it only waits briefly for the lock; what it could not record is left to the next SessionStart.
 SESSION_END_LOCK_WAIT_S = 0.5
-SESSION_END_LOKI_TIMEOUT_S = 0.5
-LOKI_TIMEOUT_S = 2.0
 SWEEP_BUDGET_S = 6.0  # well under the hook's 10 s timeout
 STAMP_MAX_AGE_S = 7 * 86400
 DEFAULT_INTERVAL_S = 120.0
@@ -329,8 +324,8 @@ class locked:
 def line_id(session_id: str, day: str, row: dict, messages: list[dict]) -> str:
     """A name for a ledger line that is the same when the same messages are recorded again.
 
-    A hook killed between the ledger and seen.json (or a Loki push whose answer was lost) records
-    the same usage twice; readers drop the repeat by this id.
+    A hook killed between the ledger and seen.json records the same usage twice; readers drop the
+    repeat by this id.
     """
     key = [session_id, day, row["agent"], row["agent_id"], row["model"], row["speed"],
            sorted([m["id"], *(m[k] for k in ALL_KEYS)] for m in messages
@@ -350,37 +345,18 @@ def ledger_lines(rows: list[dict], session_id: str, project: str, ts: float,
             for r in rows]
 
 
-def loki_streams(lines: list[dict], ts_ns: int) -> list[dict]:
-    streams = []
-    for line in lines:
-        labels = {"service": "claude-code", "event_type": "agent_usage",
-                  "model": LABEL_RE.sub("-", line["model"])[:80]}
-        streams.append({"stream": labels, "values": [[str(ts_ns), json.dumps(line, ensure_ascii=False)]]})
-    return streams
-
-
-def post_json(url: str, payload: object, timeout: float = LOKI_TIMEOUT_S) -> None:
-    req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
-                                 headers={"Content-Type": "application/json"})
-    urllib.request.urlopen(req, timeout=timeout).close()
-
-
-def record(transcript: Path, session_id: str, project: str, prices: dict,
-           loki_timeout: float = LOKI_TIMEOUT_S) -> int:
+def record(transcript: Path, session_id: str, project: str, prices: dict) -> int:
     """Record the messages not recorded before (any session). Returns the number of lines written.
 
-    Call with the lock held. Loki goes first: if it is configured and fails, nothing is written
-    and the ids stay unrecorded, so the next hook retries without a duplicate in the ledger.
-    Killed between the ledger and seen.json, or a push whose answer got lost, the same lines are
-    written again: each has an `id` that is the same then, and `summary` counts an id once.
+    Call with the lock held. Killed between the ledger and seen.json, the same lines are written
+    again by the next hook: each has an `id` that is the same then, and `summary` counts an id once.
 
     seen.json keeps, per message id, the usage already recorded ({"t": when, "u": [ALL_KEYS]}).
     A message read while it was still being written is recorded again later with only what it
     grew by. A message older than SEEN_TTL_S is skipped: its id may have expired from seen.json,
     so a resumed session's copied history would otherwise count twice.
 
-    A line's `at` is the time of its messages, one line per UTC day they were written on. The
-    Loki timestamp stays the time of the push: Loki rejects old samples by default.
+    A line's `at` is the time of its messages, one line per UTC day they were written on.
     """
     now = time.time()
     seen_path = state_dir() / "seen.json"
@@ -410,10 +386,6 @@ def record(transcript: Path, session_id: str, project: str, prices: dict,
         lines += ledger_lines(rows, session_id, project, max(m["ts"] for m in new), new)
     if not lines:
         return 0
-    url = os.environ.get("CLAUDE_USAGE_LOKI_URL", "")
-    if url:
-        post_json(f"{url.rstrip('/')}/loki/api/v1/push", {"streams": loki_streams(lines, time.time_ns())},
-                  timeout=loki_timeout)
     ledger = state_dir() / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger, "a", encoding="utf-8") as fh:
@@ -448,8 +420,8 @@ def announce(session_id: str, transcript: str, project: str) -> None:
 def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
     """What one hook call does for one session; `event` is SessionEnd or Stop.
 
-    The stamp keeps two times: `tried`, the last attempt, which throttles Stop (a slow or dead
-    Loki costs one timeout per interval, not one per turn), and `at`, the start of the last
+    The stamp keeps two times: `tried`, the last attempt, which throttles Stop (a failing or slow
+    recording is repeated once per interval, not once per turn), and `at`, the start of the last
     recording that succeeded, which tells `sweep` whether anything is left to record.
     """
     path = stamp_path(session_id)
@@ -457,17 +429,14 @@ def flush(session_id: str, transcript: Path, project: str, event: str) -> None:
     last_try = float(stamp.get("tried", stamp.get("at", 0)))
     if event == "Stop" and time.time() - last_try < stop_interval():
         return
-    ending = event == "SessionEnd"
-    wait = 0.0 if event == "Stop" else SESSION_END_LOCK_WAIT_S if ending else LOCK_WAIT_S
+    wait = 0.0 if event == "Stop" else SESSION_END_LOCK_WAIT_S if event == "SessionEnd" else LOCK_WAIT_S
     with locked(wait=wait) as lock:
         if not lock.held:
             return
-        record_stamped(path, transcript, session_id, project, load_prices(),
-                       SESSION_END_LOKI_TIMEOUT_S if ending else LOKI_TIMEOUT_S)
+        record_stamped(path, transcript, session_id, project, load_prices())
 
 
-def record_stamped(path: Path, transcript: Path, session_id: str, project: str, prices: dict,
-                   loki_timeout: float = LOKI_TIMEOUT_S) -> None:
+def record_stamped(path: Path, transcript: Path, session_id: str, project: str, prices: dict) -> None:
     """Record one session and keep its stamp: `tried` before the attempt, `at` once it succeeded.
 
     Call with the lock held. An attempt that raises leaves `at` as it was, so `sweep` still sees
@@ -477,7 +446,7 @@ def record_stamped(path: Path, transcript: Path, session_id: str, project: str, 
     stamp = {"at": 0, **_read_json(path), "tried": started,
              "transcript": str(transcript), "project": project}
     _write_json(path, stamp)
-    record(transcript, session_id, project, prices, loki_timeout)
+    record(transcript, session_id, project, prices)
     _write_json(path, {**stamp, "at": started})
 
 
@@ -489,8 +458,8 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     what is left waits for the next SessionStart. A stamp older than `max_age_s` is deleted once
     nothing is left to record for it (or its transcript is gone), and in any case when it is older
     than the seen window, because `record` skips messages that old anyway. The first failed
-    recording ends the sweep: a dead Loki then costs one timeout per SessionStart, not one per
-    session. The `current` session goes last: if it is a fork, the history it copied belongs to
+    recording ends the sweep, so a persistent fault (a full disk) costs one attempt per
+    SessionStart, not one per pending session. The `current` session goes last: if it is a fork, the history it copied belongs to
     the session that wrote it.
     """
     deadline = time.monotonic() + budget_s

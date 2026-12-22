@@ -48,7 +48,6 @@ class TempCase(unittest.TestCase):
                                            "CLAUDE_CONFIG_DIR": str(self.root / "cfg")})
         env.start()
         self.addCleanup(env.stop)
-        os.environ.pop("CLAUDE_USAGE_LOKI_URL", None)
         os.environ.pop("CLAUDE_PROJECT_DIR", None)
 
 
@@ -412,67 +411,31 @@ class StopTest(RecordCase):
         self.assertEqual(len(self.ledger()), 2)
 
 
-class LokiTest(RecordCase):
-    def setUp(self):
-        super().setUp()
-        env = mock.patch.dict(os.environ, {"CLAUDE_USAGE_LOKI_URL": "http://loki.example"})
-        env.start()
-        self.addCleanup(env.stop)
+class FailureTest(RecordCase):
+    def failing(self):
+        calls = []
 
-    def test_lines_are_pushed_with_agent_in_the_body_not_in_the_labels(self):
-        with mock.patch.object(su, "post_json") as post:
-            self.hook("SessionEnd")
-        url, payload = post.call_args.args
-        self.assertEqual(url, "http://loki.example/loki/api/v1/push")
-        labels = payload["streams"][0]["stream"]
-        self.assertEqual(labels["event_type"], "agent_usage")
-        self.assertNotIn("agent", labels)
-        self.assertNotIn("source_kind", labels)  # not derivable from a transcript: no guess
-        body = json.loads(payload["streams"][0]["values"][0][1])
-        self.assertIn("agent", body)
+        def down(*args, **kwargs):
+            calls.append(1)
+            raise OSError("disk full")
+        return calls, mock.patch.object(su, "record", side_effect=down)
 
-    def test_a_failed_push_writes_nothing_and_is_retried_without_a_duplicate(self):
-        with mock.patch.object(su, "post_json", side_effect=OSError("down")):
-            self.assertEqual(self.hook("SessionEnd"), 0)
-        self.assertEqual(self.ledger(), [])
-        with mock.patch.object(su, "post_json"):
-            self.hook("SessionEnd")
-        self.assertEqual(len(self.ledger()), 2)
+    def test_a_failing_recording_is_repeated_once_per_interval_not_once_per_turn(self):
+        calls, patch = self.failing()
+        with patch:
+            for _ in range(3):
+                self.hook("Stop")
+        self.assertEqual(len(calls), 1)
 
-    def test_session_end_gives_loki_less_time_than_a_stop(self):
-        with mock.patch.object(su, "post_json") as post:
-            self.hook("SessionEnd")
-        self.assertEqual(post.call_args.kwargs["timeout"], su.SESSION_END_LOKI_TIMEOUT_S)
-        self.append("m2", output_tokens=1)
-        with mock.patch.object(su, "post_json") as post, \
-                mock.patch.dict(os.environ, {"CLAUDE_USAGE_INTERVAL_S": "0"}):
-            self.hook("Stop")
-        self.assertEqual(post.call_args.kwargs["timeout"], su.LOKI_TIMEOUT_S)
-
-    def test_a_dead_loki_costs_one_timeout_per_session_start_not_one_per_pending_session(self):
+    def test_a_failing_recording_costs_one_attempt_per_session_start_not_one_per_pending_session(self):
         for n in range(3):
             session = f"bbbbbbbb-0000-0000-0000-00000000000{n}"
             transcript = write_session(self.root, [assistant(f"x{n}", "claude-opus-5-5", output_tokens=5)],
                                        session=session)
             su.announce(session, str(transcript), "p")
-        calls = []
-
-        def down(*args, **kwargs):
-            calls.append(1)
-            raise OSError("down")
-        with mock.patch.object(su, "post_json", side_effect=down):
+        calls, patch = self.failing()
+        with patch:
             su.sweep()
-        self.assertEqual(len(calls), 1)
-
-    def test_a_dead_loki_costs_one_attempt_per_interval_not_one_per_turn(self):
-        calls = []
-
-        def down(*args, **kwargs):
-            calls.append(1)
-            raise OSError("down")
-        with mock.patch.object(su, "post_json", side_effect=down):
-            for _ in range(3):
-                self.hook("Stop")
         self.assertEqual(len(calls), 1)
 
 
