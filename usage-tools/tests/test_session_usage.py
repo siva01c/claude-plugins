@@ -305,7 +305,7 @@ class StopTest(RecordCase):
         """Make a session's stamp `days` old, its transcripts older still (nothing left to record)."""
         path = su.stamp_path(session)
         at = time.time() - days * 86400
-        path.write_text(json.dumps({**json.loads(path.read_text()), "at": at}))
+        path.write_text(json.dumps({**json.loads(path.read_text()), "at": at, "born": at}))
         for transcript in (self.transcript, *self.root.glob(f"{session}/subagents/*.jsonl")):
             os.utime(transcript, (at - 60, at - 60))
 
@@ -324,6 +324,57 @@ class StopTest(RecordCase):
         self.age_stamp(su.STAMP_MAX_AGE_S / 86400 + 3)
         su.sweep()  # nothing left now
         self.assertFalse(su.stamp_path(SESSION).exists())
+
+    def test_the_stamp_of_a_session_resumed_after_a_long_pause_survives_its_own_start(self):
+        self.hook("Stop")
+        self.age_stamp(su.STAMP_MAX_AGE_S / 86400 + 3)
+        self.hook("SessionStart")  # the same session id, resumed: sweeps with itself as current
+        self.assertTrue(su.stamp_path(SESSION).exists())
+        self.append("m2", output_tokens=11)  # then it dies before its first Stop
+        os.utime(self.transcript, (time.time() + 5, time.time() + 5))
+        self.hook("SessionStart", session="aaaaaaaa-0000-0000-0000-000000000000",
+                  transcript=self.root / "other.jsonl")
+        self.assertEqual(self.ledger()[-1]["output_tokens"], 11)
+
+    def test_every_stamp_a_hook_creates_has_a_start_time_that_a_failure_does_not_move(self):
+        su.announce(SESSION, str(self.transcript), "p")
+        born = json.loads(su.stamp_path(SESSION).read_text())["born"]
+        self.assertGreater(born, 0)
+        other = "dddddddd-0000-0000-0000-000000000000"
+        self.hook("Stop", session=other)  # no SessionStart before it: record_stamped makes the stamp
+        stamp = su.stamp_path(other)
+        first = json.loads(stamp.read_text())["born"]
+        self.assertGreater(first, 0)
+        with mock.patch.object(su, "record", side_effect=OSError("bad")), \
+                mock.patch.dict(os.environ, {"CLAUDE_USAGE_INTERVAL_S": "0"}):
+            self.hook("Stop", session=other)
+        self.assertEqual(json.loads(stamp.read_text())["born"], first)
+
+    def test_a_failing_session_with_a_stamp_made_by_record_stamped_ages_out(self):
+        other = "dddddddd-0000-0000-0000-000000000000"
+        with mock.patch.object(su, "record", side_effect=OSError("bad")):
+            self.hook("Stop", session=other)
+        stamp = su.stamp_path(other)
+        data = json.loads(stamp.read_text())
+        data["born"] = time.time() - su.SEEN_TTL_S - 60
+        stamp.write_text(json.dumps(data))
+        os.utime(stamp, None)  # the file itself is fresh: only its own times count
+        with mock.patch.object(su, "record", side_effect=OSError("bad")):
+            su.sweep()
+        self.assertFalse(stamp.exists())
+
+    def test_a_stamp_from_an_earlier_build_without_times_goes_once_nothing_is_left(self):
+        stamp = su.stamp_path(SESSION)
+        state = self.root / "state"
+        state.mkdir()
+        stamp.write_text(json.dumps({"transcript": str(self.transcript), "project": "p"}))
+        os.utime(self.transcript, (time.time() - 3600, time.time() - 3600))
+        for sub in self.root.glob(f"{SESSION}/subagents/*.jsonl"):
+            os.utime(sub, (time.time() - 3600, time.time() - 3600))
+        su.sweep()
+        self.assertEqual(self.ledger()[-1]["session_id"], SESSION)  # at 0: there was usage left
+        su.sweep()
+        self.assertTrue(stamp.exists())  # now it has times of its own
 
     def test_a_stamp_older_than_the_seen_window_is_deleted_whatever_is_left(self):
         self.hook("Stop")
@@ -469,6 +520,28 @@ class StopTest(RecordCase):
         self.assertEqual((state / "ledger.jsonl").read_text(), '{"keep": 1}\n')  # nothing was cut
         self.hook("SessionEnd")
         self.assertEqual(len(self.ledger()), 3)
+
+    def test_a_journal_with_values_no_commit_writes_is_dropped_whatever_error_it_would_raise(self):
+        state = self.root / "state"
+        state.mkdir()
+        (state / "ledger.jsonl").write_text('{"keep": 1}\n' * 3)
+        for size in (-1, True, 2.5, "7", None):
+            (state / "pending.json").write_text(
+                json.dumps({"ledger_size": size, "lines": [{"x": 1}], "seen": {}}))
+            su.recover()
+            self.assertFalse((state / "pending.json").exists(), size)
+        self.assertEqual((state / "ledger.jsonl").read_text(), '{"keep": 1}\n' * 3)
+
+    def test_the_text_summary_survives_a_lone_surrogate_in_a_model_name(self):
+        broken = write_session(self.root, [assistant("m1", "claude-opus-5-5\ud800", output_tokens=3)],
+                               session="cccccccc-0000-0000-0000-000000000000")
+        self.hook("SessionEnd", session="cccccccc-0000-0000-0000-000000000000", transcript=broken)
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="utf-8")
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(su.main(["x", "summary"]), 0)
+            out.flush()
+        self.assertIn(b"claude-opus-5-5\\ud800", raw.getvalue())
 
     def test_a_corrupt_journal_is_dropped_and_recording_goes_on(self):
         state = self.root / "state"

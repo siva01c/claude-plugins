@@ -417,13 +417,20 @@ def recover() -> None:
     if not path.exists():
         return
     journal = _read_json(path)
-    try:
-        apply(journal, _read_json(state_dir() / "seen.json"))
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
-        # A journal that can never be applied would block every later recording: drop it. An
-        # OSError (disk full, permissions) propagates and the journal stays for the next try.
-        print(f"usage-tools: dropped an unusable journal: {exc}", file=sys.stderr)
+    if valid_journal(journal):
+        apply(journal, _read_json(state_dir() / "seen.json"))  # an OSError keeps it for the next try
+    else:
+        # Nothing this code wrote: it would block every later recording, so drop it.
+        print("usage-tools: dropped an unusable journal", file=sys.stderr)
     path.unlink()
+
+
+def valid_journal(journal: dict) -> bool:
+    size = journal.get("ledger_size")
+    return (isinstance(size, int) and not isinstance(size, bool) and size >= 0
+            and isinstance(journal.get("lines"), list)
+            and all(isinstance(line, dict) for line in journal["lines"])
+            and isinstance(journal.get("seen"), dict))
 
 
 def stamp_path(session_id: str) -> Path:
@@ -446,8 +453,7 @@ def announce(session_id: str, transcript: str, project: str) -> None:
     """
     path = stamp_path(session_id)
     stamp = {"at": 0, **_read_json(path), "transcript": transcript, "project": project}
-    if not stamp["at"]:
-        stamp.setdefault("born", time.time())  # a session that never recorded ages from its start
+    stamp.setdefault("born", time.time())  # when it ages from, if it never records
     _write_json(path, stamp)
 
 
@@ -477,7 +483,7 @@ def record_stamped(path: Path, transcript: Path, session_id: str, project: str, 
     what is left to record.
     """
     started = time.time()
-    stamp = {"at": 0, **_read_json(path), "tried": started,
+    stamp = {"at": 0, "born": started, **_read_json(path), "tried": started,
              "transcript": str(transcript), "project": project}
     _write_json(path, stamp)
     record(transcript, session_id, project, prices)
@@ -492,10 +498,12 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     what is left waits for the next SessionStart. A stamp older than `max_age_s` is deleted once
     nothing is left to record for it (or its transcript is gone), and in any case when it is older
     than the seen window, because `record` skips messages that old anyway. A stamp is as old as
-    its last successful recording (else its start), not as its file: a session that keeps failing
-    is retried on every sweep and still ages out. A session that fails does not stop the others.
-    The `current` session goes last: if it is a fork, the history it copied belongs to the
-    session that wrote it.
+    its last successful recording or its start (`at`, `born`), never as its file, which every
+    failed attempt rewrites: a session that keeps failing is retried on every sweep and still ages
+    out. A stamp with neither (an earlier build) is deleted once nothing is left to record. A
+    session that fails does not stop the others. The `current` session is never deleted (it may be
+    a session resumed after a long pause) and goes last: if it is a fork, the history it copied
+    belongs to the session that wrote it.
     """
     deadline = time.monotonic() + budget_s
     now = time.time()
@@ -505,10 +513,11 @@ def sweep(max_age_s: float = STAMP_MAX_AGE_S, budget_s: float = SWEEP_BUDGET_S,
     for path in sorted(state_dir().glob("*.stamp"), key=lambda p: (p.stem == current, p)):
         try:
             stamp = _read_json(path)
-            age = now - (float(stamp.get("at") or stamp.get("born") or 0) or path.stat().st_mtime)
             transcript = Path(str(stamp.get("transcript") or ""))
             pending = transcript.is_file() and last_written(transcript) > float(stamp.get("at", 0))
-            if age > SEEN_TTL_S or (age > max_age_s and not pending):
+            alive = max(float(stamp.get("at") or 0), float(stamp.get("born") or 0))
+            age = now - alive if alive else 0 if pending else math.inf
+            if path.stem != current and (age > SEEN_TTL_S or (age > max_age_s and not pending)):
                 path.unlink()
                 continue
             if not pending:
@@ -682,6 +691,10 @@ def main(argv: list[str]) -> int:
     summ.add_argument("--days", type=int, default=7)
     summ.add_argument("--json", action="store_true")
     args = parser.parse_args(argv[1:])
+    try:  # a name with a lone surrogate must not make the report fail
+        sys.stdout.reconfigure(errors="backslashreplace")
+    except AttributeError:
+        pass
     return {"hook": lambda _: hook(), "report": report, "summary": summary_cmd}[args.command](args)
 
 
