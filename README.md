@@ -13,7 +13,7 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 | [drupal-dev-tools](drupal-dev-tools/) | 4.2.0 | `/drupal-dev-tools:drupal` audit command, skills: module development, DTO design, security review |
 | [ddev-tools](ddev-tools/) | 1.0.0 | `drupal-ddev` agent, skill: DDEV operations for Drupal projects |
 | [git-tools](git-tools/) | 1.0.0 | Skill: git worktrees for parallel, conflict-free work |
-| [security-tools](security-tools/) | 1.1.1 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
+| [security-tools](security-tools/) | 1.2.0 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
 | [docker-tools](docker-tools/) | 1.0.0 | Skills: Docker Compose for Drupal stacks, Docker Model Runner for local AI models |
 | [cicd-tools](cicd-tools/) | 1.1.0 | Skills: GitLab CI and GitHub Actions pipelines for Drupal projects |
 | [workflow-tools](workflow-tools/) | 1.1.0 | Skills: phased feature/deploy workflows and a tiny-fix path, rigor scaled to risk |
@@ -40,8 +40,8 @@ DDEV is a multiplatform local development environment (built on Docker), so it h
 
 ### security-tools
 
-- **`owasp-asvs`** — OWASP ASVS v5.0 verification checklist (V1–V14) with every requirement mapped to Drupal 11 APIs (`Xss::filter()`, Query Builder, Flood control, Key module…), critical security patterns in PHP, red-flags table, and recommended Drupal security modules.
-- **`semgrep`** — Semgrep as the deterministic SAST layer under a security review: runs through a local `semgrep` or `docker run semgrep/semgrep` (no global install) with `p/php`, `p/owasp-top-ten`, `p/secrets` and custom Drupal rules (SQL injection in `query()`/`db_query()`, XSS through `#markup` and `Markup::create()`, superglobals, `\Drupal::` in DI classes, debug leftovers, routes without access checks). Every custom rule maps to an ASVS requirement and has a `ruleid:`/`ok:` fixture for `semgrep --test`; every finding is reported with rule id, `file:line`, ASVS and a triage verdict.
+- **`owasp-asvs`** — OWASP ASVS v5.0 verification checklist: a selection of requirements from V1–V16, with their real ASVS 5.0.0 IDs and levels, each mapped to Drupal 11 APIs (`Xss::filter()`, Query Builder, Flood control, Key module…), critical security patterns in PHP, red-flags table, and recommended Drupal security modules.
+- **`semgrep`** — Semgrep as the deterministic SAST layer under a security review: runs through a local `semgrep` or `docker run semgrep/semgrep` (no global install) with `p/php`, `p/owasp-top-ten`, `p/secrets` and custom Drupal rules (SQL injection in `query()`/`db_query()`, XSS through `#markup` and `Markup::create()`, superglobals, `\Drupal::` in DI classes, debug leftovers, routes without access checks or CSRF protection). Every custom rule maps to an ASVS requirement and has a `ruleid:`/`ok:` fixture for `semgrep --test`; every finding is reported with rule id, `file:line`, ASVS and a triage verdict.
 
 ### docker-tools
 

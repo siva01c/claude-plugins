@@ -29,6 +29,11 @@ class SqlController extends ControllerBase {
     return new static($container->get('database'));
   }
 
+  public function constantTableName() {
+    // ok: drupal-sqli-concatenated-query
+    return $this->connection->query('SELECT id FROM {' . self::TABLE . '} WHERE shop_id IN (:shops[])', [':shops[]' => [1, 2]]);
+  }
+
   public function concatenated(string $title) {
     // ruleid: drupal-sqli-concatenated-query
     return $this->connection->query("SELECT nid FROM {node_field_data} WHERE title = '" . $title . "'");
@@ -47,6 +52,11 @@ class SqlController extends ControllerBase {
   public function legacy(string $title) {
     // ruleid: drupal-sqli-concatenated-query
     return db_query('SELECT nid FROM {node_field_data} WHERE title = ' . $title);
+  }
+
+  public function ranged(string $title) {
+    // ruleid: drupal-sqli-concatenated-query
+    return $this->connection->queryRange("SELECT nid FROM {node_field_data} WHERE title = '" . $title . "'", 0, 10);
   }
 
   public function placeholder(string $title) {
