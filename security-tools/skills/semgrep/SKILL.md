@@ -61,7 +61,7 @@ registry packs were not run.
 
 | Rule id | Finds | ASVS | Severity |
 |---|---|---|---|
-| `drupal-sqli-concatenated-query` | `->query()` / `->queryRange()` / `db_query()` with concatenated, interpolated or `sprintf()`-built SQL | V1.2.4 | ERROR |
+| `drupal-sqli-concatenated-query` | `->query()` / `->queryRange()` / `db_query()` with SQL that concatenates or interpolates a variable or a call, or is built with `sprintf()` | V1.2.4 | ERROR |
 | `drupal-xss-markup-unescaped` | A variable in `#markup` without `t()`, `Xss::filter()` or `Html::escape()` | V1.2.1 | WARNING |
 | `drupal-xss-markup-create` | `Markup::create()` with a variable that was not filtered | V1.2.1 | WARNING |
 | `drupal-superglobal-access` | `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_FILES`, `$_SERVER` | V2.2.2 | WARNING |
@@ -69,7 +69,7 @@ registry packs were not run.
 | `drupal-debug-output` | `var_dump`, `print_r`, `dpm`, `kint`, `dump`, `dd` … | V13.4.2 | WARNING |
 | `drupal-route-without-access-check` | A route with no access requirement (`_permission`, `_access`, `_role`, `_user_is_logged_in`, `_access_*`, `*_access`, `*_permission`) | V8.2.1 | WARNING |
 | `drupal-route-state-changing-without-csrf` | A route that lists POST, PUT, PATCH or DELETE without `_csrf_token` / `_csrf_request_header_token` (form routes and routes with `_auth` excluded) | V3.5.1 | WARNING |
-| `drupal-route-cookie-auth-state-changing-without-csrf` | The same, on a route whose `_auth` lists `cookie` | V3.5.1 | WARNING |
+| `drupal-route-cookie-auth-state-changing-without-csrf` | The same, on a route whose `_auth` lists `cookie` (form routes excluded) | V3.5.1 | WARNING |
 | `drupal-route-public-access-on-admin-path` | `_access: 'TRUE'` on a path under `/admin` | V8.2.1 | ERROR |
 | `drupal-route-public-state-changing` | `_access: 'TRUE'` on a route with a state-changing method (audit) | V8.2.1 | WARNING |
 
@@ -221,5 +221,5 @@ what it now finds and one `ok:` for what it must leave alone.
 
 The two rule files are the PHP and routing rules of
 [drupal-sast-rules](https://github.com/siva01c/drupal-sast-rules) (`rules/drupal-php.yml`
-is `rules/drupal.yml` here). Change a rule there first and copy it here, so the two do not
-drift apart.
+is `rules/drupal.yml` here; only the file names in the header comments differ). Change a
+rule there first and copy it here: a fix made only here is lost with the next copy.

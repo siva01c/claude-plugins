@@ -38,11 +38,16 @@ rules:
           - metavariable-pattern:
               metavariable: $QUERY
               pattern: $LEFT . $RIGHT
-          # A variable somewhere in the string: concatenating only literals and class
-          # constants (a table name from `Foo::TABLE`) is not reported.
-          - metavariable-regex:
+          # A variable or a call somewhere in the string: concatenating only literals and
+          # class constants (a table name from `Foo::TABLE`) is not reported. The call
+          # patterns catch input read without a variable (`\Drupal::request()->query->get()`).
+          - metavariable-pattern:
               metavariable: $QUERY
-              regex: '(?s).*\$[A-Za-z_{].*'
+              patterns:
+                - pattern-either:
+                    - pattern-regex: '\$[A-Za-z_{]'
+                    - pattern: $FUNC(...)
+                    - pattern: $CLASS::$METHOD(...)
       - patterns:
           - pattern-either:
               - pattern: db_query($QUERY, ...)
@@ -134,7 +139,8 @@ rules:
     message: >-
       Direct access to a PHP superglobal. Read input from the Symfony Request
       (`$request->query`, `$request->request`, `$request->cookies`,
-      `$request->files`) and validate it server-side.
+      `$request->files`, `$request->headers`, `$request->server`) and validate
+      it server-side.
     metadata:
       category: security
       asvs: ["V2.2.2"]
@@ -146,6 +152,7 @@ rules:
         runs before Drupal boots (settings.php, a front controller) or in a
         comment. `$_SERVER` holds request headers and the URI next to server
         values: read them from `$request->headers` and `$request->server`.
+        False positive for `$_SERVER['argv']` in a command-line script.
       references:
         - https://www.drupal.org/docs/drupal-apis/routing-system/using-parameters-in-routes
     pattern-regex: '\$_(GET|POST|REQUEST|COOKIE|FILES|SERVER)\b'

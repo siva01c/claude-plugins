@@ -232,3 +232,34 @@ fixture.only_format:
     _controller: '\Drupal\fixture\Controller\FormatController::page'
   requirements:
     _format: 'json'
+
+# The scalar form of `methods` is the same as a list with one entry.
+# ruleid: drupal-route-state-changing-without-csrf
+fixture.post_scalar_method:
+  path: '/fixture/scalar'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\SaveController::save'
+  requirements:
+    _permission: 'access content'
+  methods: POST
+
+# ok: drupal-route-state-changing-without-csrf
+fixture.get_scalar_method:
+  path: '/fixture/scalar-get'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\SaveController::view'
+  requirements:
+    _permission: 'access content'
+  methods: GET
+
+# A form route with cookie authentication still carries the form token.
+# ok: drupal-route-cookie-auth-state-changing-without-csrf
+fixture.form_cookie_auth:
+  path: '/fixture/form-cookie'
+  defaults:
+    _form: '\Drupal\fixture\Form\SettingsForm'
+  requirements:
+    _permission: 'access content'
+  options:
+    _auth: ['cookie']
+  methods: [GET, POST]

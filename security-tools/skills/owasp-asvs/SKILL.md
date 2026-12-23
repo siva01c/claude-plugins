@@ -81,8 +81,8 @@ Authentication and authorization of API routes are in V8 (V8.2.1).
 
 | ID | Level | Requirement | Drupal Validation |
 |----|-------|-------------|-------------------|
-| V5.2.1 | L1 | File size limits | `FileSizeLimit` constraint / `file_validate_size`, `upload_max_filesize` |
-| V5.2.2 | L1 | File extension and content type checked | `FileExtension` constraint / `file_validate_extensions` plus a MIME check |
+| V5.2.1 | L1 | File size limits | `FileSizeLimit` upload validator, `upload_max_filesize` |
+| V5.2.2 | L1 | File extension and content type checked | `FileExtension` upload validator plus a MIME check (`FileIsImage` for images) |
 | V5.3.1 | L1 | Uploaded files are not executed as server-side code | Core `.htaccess` in files directories; `private://` for sensitive files |
 | V5.3.2 | L1 | No user-submitted file names in file paths (path traversal) | `basename()`, `FileSystem::realpath()` and a prefix check |
 | V5.4.3 | L2 | Files from untrusted sources scanned for malware | `clamav` module |
@@ -127,7 +127,7 @@ Secrets are in V13 (V13.3.1).
 | V11.3.2 | L1 | Only approved ciphers and modes (AES-GCM) | `encrypt` / `real_aes`, libsodium; no home-made crypto |
 | V11.4.1 | L1 | Only approved hash functions; no MD5 for security | SHA-256+, `Crypt::hashBase64()`, `Crypt::hmacBase64()` |
 | V11.4.2 | L2 | Passwords stored with an approved key derivation function | Core `password` service; never hash passwords yourself |
-| V11.5.1 | L2 | Non-guessable values from a CSPRNG | `Crypt::randomBytes()`, `Crypt::randomBytesBase64()`, `random_bytes()` |
+| V11.5.1 | L2 | Non-guessable values from a CSPRNG | `random_bytes()`, `Crypt::randomBytesBase64()` |
 
 ### V12 — Secure Communication
 
@@ -323,13 +323,14 @@ $response->headers->set('X-Frame-Options', 'SAMEORIGIN');
 ### File Upload Validation (V5.2.1, V5.2.2)
 
 ```php
-// SAFE — validate extension and MIME type
+// SAFE — validate extension and size (validator plugins; the file_validate_*
+// functions were removed in Drupal 11)
 $validators = [
-  'file_validate_extensions' => ['pdf jpg png'],
-  'file_validate_size'       => [10 * 1024 * 1024], // 10 MB
-  'file_validate_image_resolution' => ['2000x2000'],
+  'FileExtension' => ['extensions' => 'pdf jpg png'],
+  'FileSizeLimit' => ['fileLimit' => 10 * 1024 * 1024], // 10 MB
+  'FileImageDimensions' => ['maxDimensions' => '2000x2000'],
 ];
-$file = file_save_upload('my_field', $validators, 'private://', FILE_EXISTS_RENAME);
+$file = file_save_upload('my_field', $validators, 'private://', 0);
 if (!$file) {
   // Upload failed validation
 }
@@ -368,7 +369,8 @@ Before any code is committed:
 - [ ] **V7.4.1** Session destroyed on logout
 - [ ] **V8.2.2** Entity access checked on every object load (not just route)
 - [ ] **V12.2.1** All traffic over TLS; HTTP redirects to HTTPS
-- [ ] **V15.2.1** `composer audit` passes; `composer.lock` committed
+- [ ] **V15.2.1** `composer audit` passes
+- [ ] **V15.1.2** `composer.lock` committed
 - [ ] **V13.4.2** Debug/verbose error modes disabled in production
 - [ ] **V11.4.1** No MD5/SHA-1 for security-sensitive operations
 
