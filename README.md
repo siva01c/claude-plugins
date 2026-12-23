@@ -18,6 +18,7 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 | [cicd-tools](cicd-tools/) | 1.1.0 | Skills: GitLab CI and GitHub Actions pipelines for Drupal projects |
 | [workflow-tools](workflow-tools/) | 1.1.0 | Skills: phased feature/deploy workflows and a tiny-fix path, rigor scaled to risk |
 | [quality-tools](quality-tools/) | 1.1.0 | Skills: SOLID and DRY design review rules, technical-debt audit |
+| [usage-tools](usage-tools/) | 1.0.0 | Hooks, skill and `/usage-tools:session-cost`: tokens and API-equivalent cost per agent and subagent |
 
 ### drupal-dev-tools
 
@@ -69,6 +70,14 @@ Design review rules that pair with `security-tools:owasp-asvs` in a code review,
 - **`dry`** — duplicated *knowledge* (rules, constants, parsers, protocol details) rather than similar-looking text: what to look for, what is not a finding, severity by whether the copies have already drifted.
 - **`technical-debt`** — the debt of one project and the tasks it needs: outdated and end-of-life versions (PHP, Drupal core, Node, Python, databases, images, CI) and debt in code and process (deprecations, skipped tests, bypassed checks, CI that tests nothing, config drift). Read-only: it ranks findings by priority with evidence, shapes tasks and stories with subtasks, avoids duplicating open issues, and files nothing until you agree.
 
+### usage-tools
+
+Not Drupal-specific: it works in any Claude Code project. Shows what a session cost, split into the main agent and every subagent, which a session total alone does not tell you.
+
+- **Hooks** (`SessionStart`, `Stop`, `SessionEnd`) read the session transcript and each subagent's transcript, price the tokens from `scripts/model-prices.json` and append one line per day, agent, model and speed to a local ledger (`ledger.jsonl`). A message is recorded once, even when a session is resumed or forked; a session that ended without `SessionEnd` is recorded by the next `SessionStart`.
+- **`session-cost` skill and `/usage-tools:session-cost`** — the cost of the current session per agent (`Cost (API-equivalent): 2.41 USD, 10.25M tokens — main 1.90 USD / 8.1M; subagent:Explore ×2 0.51 USD / 2.1M`) and totals per day and agent over the last N days.
+- Tokens are exact, the price is the API list price: on a subscription it is a yardstick for comparing sessions, not an invoice. A model missing from the price file is counted with cost 0 and reported; point `CLAUDE_USAGE_PRICES` at your own copy to change prices.
+
 ## Installation
 
 ### Step 1: Add the Marketplace
@@ -100,6 +109,7 @@ Install any plugin with `/plugin install <plugin-name>@<marketplace-name>`:
 /plugin install cicd-tools@dev-tools
 /plugin install workflow-tools@dev-tools
 /plugin install quality-tools@dev-tools
+/plugin install usage-tools@dev-tools
 ```
 
 ### Step 4: Verify Installation
