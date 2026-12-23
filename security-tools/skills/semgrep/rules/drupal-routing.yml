@@ -1,8 +1,8 @@
 # Custom Semgrep rule for Drupal *.routing.yml files.
 #
 # A route is recognised by having both `path` and `defaults`, so other YAML
-# (services, config, info files) is not reported. `metadata.asvs` uses the
-# requirement IDs of the security-tools `owasp-asvs` skill.
+# (services, config, info files) is not reported, and every rule is limited to
+# `*.routing.yml` files. `metadata.asvs` holds requirement IDs of OWASP ASVS 5.0.0.
 #
 # Tests: rules/drupal-routing.test.yaml holds `ruleid:` / `ok:` fixtures.
 #   semgrep --test rules/
@@ -18,7 +18,7 @@ rules:
       `_access: 'TRUE'`.
     metadata:
       category: security
-      asvs: ["V8.1.3", "V4.2.1"]
+      asvs: ["V8.2.1"]
       cwe: ["CWE-862: Missing Authorization"]
       owasp: ["A01:2021 - Broken Access Control"]
       confidence: MEDIUM
@@ -26,10 +26,17 @@ rules:
         True positive for a route without `requirements:` (Drupal denies it,
         but the intent is missing) and for a route whose requirements hold
         only `_csrf_token`, `_format`, `_method` or parameter patterns. False
-        positive when a contrib access check is used (a custom `_*_access`
-        key provided by another module): check its access_check service.
+        positive when an access check has a key the rule does not recognise
+        (it knows the core keys and `_access_*`, `*_access`, `*_permission`):
+        check its access_check service.
       references:
         - https://www.drupal.org/docs/drupal-apis/routing-system/access-checking-on-routes
+    # Route files only: other YAML (a view's config has `path` and `defaults` too) is not a route.
+    # The second entry is this rule's own fixture.
+    paths:
+      include:
+        - "*.routing.yml"
+        - "drupal-routing.test.yaml"
     patterns:
       - pattern: |
           $ROUTE:
@@ -38,12 +45,83 @@ rules:
             ...
             defaults: $DEFAULTS
             ...
+      # Any access requirement: the core keys and the usual names of contrib and custom
+      # access checks (`_access_*`, `*_access`, `*_permission`).
+      - pattern-not:
+          patterns:
+            - pattern: |
+                $ROUTE:
+                  ...
+                  requirements:
+                    ...
+                    $KEY: $ACCESS
+                    ...
+                  ...
+            - metavariable-regex:
+                metavariable: $KEY
+                regex: '^_(permission|role|user_is_logged_in|access|access_.+|.+_access|.+_permission)$'
+
+  - id: drupal-route-state-changing-without-csrf
+    languages: [yaml]
+    severity: WARNING
+    message: >-
+      Route $ROUTE accepts a state-changing method (POST, PUT, PATCH, DELETE) and has no
+      CSRF requirement. With cookie authentication another site can make a logged-in
+      user's browser send the request. Add `_csrf_token: 'TRUE'` (links) or
+      `_csrf_request_header_token: 'TRUE'` (requests made by JavaScript with an
+      `X-CSRF-Token` header from `/session/token`).
+    metadata:
+      category: security
+      asvs: ["V3.5.1"]
+      cwe: ["CWE-352: Cross-Site Request Forgery (CSRF)"]
+      owasp: ["A01:2021 - Broken Access Control"]
+      confidence: MEDIUM
+      triage: >-
+        True positive when the route is reachable with a session cookie (the default).
+        Lower impact when the session cookie is SameSite=Lax (Drupal's default setting
+        `cookie_samesite`), which already blocks most cross-site POSTs, but it is still a
+        missing control. False positive when the route is only used with token or
+        key authentication (`options: _auth: [...]`, listed below as excluded), or when the
+        controller checks the token itself. Not reported: form routes (`_form`,
+        `_entity_form`), which carry the form token, and routes without a `methods:` key,
+        which accept every method; review controllers that change state on such a route.
+        A route with `_auth: [basic_auth]` is skipped like other non-cookie providers, although
+        a browser resends Basic credentials by itself; Drupal's header-token check only applies
+        to session requests, so such a route needs its own protection if browsers use it.
+      references:
+        - https://www.drupal.org/node/2133117
+    # Route files only: other YAML (a view's config has `path` and `defaults` too) is not a route.
+    # The second entry is this rule's own fixture.
+    paths:
+      include:
+        - "*.routing.yml"
+        - "drupal-routing.test.yaml"
+    patterns:
+      # `methods: [POST]` and the scalar form `methods: POST` are the same for the router.
+      - pattern-either:
+          - pattern: |
+              $ROUTE:
+                ...
+                path: $PATH
+                ...
+                methods: [..., $METHOD, ...]
+                ...
+          - pattern: |
+              $ROUTE:
+                ...
+                path: $PATH
+                ...
+                methods: $METHOD
+                ...
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '(?i)^[''"]?(POST|PUT|PATCH|DELETE)[''"]?$'
       - pattern-not-inside: |
           $ROUTE:
             ...
             requirements:
               ...
-              _permission: $ACCESS
+              _csrf_token: $VALUE
               ...
             ...
       - pattern-not-inside: |
@@ -51,7 +129,92 @@ rules:
             ...
             requirements:
               ...
-              _access: $ACCESS
+              _csrf_request_header_token: $VALUE
+              ...
+            ...
+      - pattern-not-inside: |
+          $ROUTE:
+            ...
+            options:
+              ...
+              _auth: $AUTH
+              ...
+            ...
+      # A form route: the form API adds and checks its own token for a logged-in user.
+      - pattern-not-inside: |
+          $ROUTE:
+            ...
+            defaults:
+              ...
+              _form: $FORM
+              ...
+            ...
+      - pattern-not-inside: |
+          $ROUTE:
+            ...
+            defaults:
+              ...
+              _entity_form: $FORM
+              ...
+            ...
+
+  - id: drupal-route-cookie-auth-state-changing-without-csrf
+    languages: [yaml]
+    severity: WARNING
+    message: >-
+      Route $ROUTE accepts a state-changing method, lists the `cookie` authentication provider
+      and has no CSRF requirement. Cookie authentication is exactly the case CSRF protection
+      exists for: add `_csrf_token: 'TRUE'` or `_csrf_request_header_token: 'TRUE'`.
+    metadata:
+      category: security
+      asvs: ["V3.5.1"]
+      cwe: ["CWE-352: Cross-Site Request Forgery (CSRF)"]
+      owasp: ["A01:2021 - Broken Access Control"]
+      confidence: HIGH
+      triage: >-
+        True positive. The companion rule drupal-route-state-changing-without-csrf skips routes
+        that declare `options: _auth`, because key or token authentication is not CSRF-prone;
+        this one catches the routes among them that also accept the session cookie. Form
+        routes (`_form`, `_entity_form`) are not reported: they carry the form token.
+      references:
+        - https://www.drupal.org/node/2133117
+    # Route files only: other YAML (a view's config has `path` and `defaults` too) is not a route.
+    # The second entry is this rule's own fixture.
+    paths:
+      include:
+        - "*.routing.yml"
+        - "drupal-routing.test.yaml"
+    patterns:
+      - pattern-either:
+          - pattern: |
+              $ROUTE:
+                ...
+                methods: [..., $METHOD, ...]
+                ...
+                options:
+                  ...
+                  _auth: [..., cookie, ...]
+                  ...
+                ...
+          - pattern: |
+              $ROUTE:
+                ...
+                methods: $METHOD
+                ...
+                options:
+                  ...
+                  _auth: [..., cookie, ...]
+                  ...
+                ...
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '(?i)^[''"]?(POST|PUT|PATCH|DELETE)[''"]?$'
+      - pattern-not-inside: |
+          $ROUTE:
+            ...
+            requirements:
+              ...
+              _csrf_token: $VALUE
               ...
             ...
       - pattern-not-inside: |
@@ -59,46 +222,110 @@ rules:
             ...
             requirements:
               ...
-              _custom_access: $ACCESS
+              _csrf_request_header_token: $VALUE
+              ...
+            ...
+      # A form route: the form API adds and checks its own token for a logged-in user.
+      - pattern-not-inside: |
+          $ROUTE:
+            ...
+            defaults:
+              ...
+              _form: $FORM
               ...
             ...
       - pattern-not-inside: |
           $ROUTE:
             ...
-            requirements:
+            defaults:
               ...
-              _entity_access: $ACCESS
+              _entity_form: $FORM
               ...
             ...
-      - pattern-not-inside: |
+
+  - id: drupal-route-public-access-on-admin-path
+    languages: [yaml]
+    severity: ERROR
+    message: >-
+      Route $ROUTE is open to everyone (`_access: 'TRUE'`) but its path is under /admin.
+      Administration pages need a permission (`_permission`) or a custom access check.
+    metadata:
+      category: security
+      asvs: ["V8.2.1"]
+      cwe: ["CWE-862: Missing Authorization"]
+      owasp: ["A01:2021 - Broken Access Control"]
+      confidence: HIGH
+      triage: >-
+        True positive unless the page is a public landing page that happens to live under
+        /admin (rare). Anything that shows or changes site data is a finding.
+      references:
+        - https://www.drupal.org/docs/drupal-apis/routing-system/access-checking-on-routes
+    # Route files only: other YAML (a view's config has `path` and `defaults` too) is not a route.
+    # The second entry is this rule's own fixture.
+    paths:
+      include:
+        - "*.routing.yml"
+        - "drupal-routing.test.yaml"
+    patterns:
+      - pattern: |
+          $ROUTE:
+            ...
+            path: $PATH
+            ...
+            requirements:
+              ...
+              _access: 'TRUE'
+              ...
+            ...
+      - metavariable-regex:
+          metavariable: $PATH
+          regex: '^[''"]?/admin(/|[''"]?$)'
+
+  - id: drupal-route-public-state-changing
+    languages: [yaml]
+    severity: WARNING
+    message: >-
+      Route $ROUTE is open to everyone (`_access: 'TRUE'`) and accepts a state-changing
+      method. Check that the controller authenticates the caller itself (a signed webhook,
+      a token in the request), validates the input and limits the rate.
+    metadata:
+      category: security
+      asvs: ["V8.2.1"]
+      cwe: ["CWE-862: Missing Authorization"]
+      owasp: ["A01:2021 - Broken Access Control"]
+      confidence: LOW
+      triage: >-
+        An audit rule. A public POST for a contact form, a registration or a webhook is a
+        legitimate case. True positive when the controller reads or changes data tied to a
+        user or a site and does not check a token.
+      references:
+        - https://www.drupal.org/docs/drupal-apis/routing-system/access-checking-on-routes
+    # Route files only: other YAML (a view's config has `path` and `defaults` too) is not a route.
+    # The second entry is this rule's own fixture.
+    paths:
+      include:
+        - "*.routing.yml"
+        - "drupal-routing.test.yaml"
+    patterns:
+      - pattern: |
           $ROUTE:
             ...
             requirements:
               ...
-              _entity_create_access: $ACCESS
+              _access: 'TRUE'
               ...
             ...
-      - pattern-not-inside: |
-          $ROUTE:
-            ...
-            requirements:
-              ...
-              _entity_create_any_access: $ACCESS
-              ...
-            ...
-      - pattern-not-inside: |
-          $ROUTE:
-            ...
-            requirements:
-              ...
-              _role: $ACCESS
-              ...
-            ...
-      - pattern-not-inside: |
-          $ROUTE:
-            ...
-            requirements:
-              ...
-              _user_is_logged_in: $ACCESS
-              ...
-            ...
+      - pattern-either:
+          - pattern: |
+              $ROUTE:
+                ...
+                methods: [..., $METHOD, ...]
+                ...
+          - pattern: |
+              $ROUTE:
+                ...
+                methods: $METHOD
+                ...
+      - metavariable-regex:
+          metavariable: $METHOD
+          regex: '(?i)^[''"]?(POST|PUT|PATCH|DELETE)[''"]?$'
