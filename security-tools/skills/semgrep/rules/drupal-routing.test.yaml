@@ -58,3 +58,208 @@ fixture.logged_in:
     _controller: '\Drupal\fixture\Controller\MeController::build'
   requirements:
     _user_is_logged_in: 'TRUE'
+
+# ruleid: drupal-route-state-changing-without-csrf
+fixture.post_no_csrf:
+  path: '/api/fixture/update'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\UpdateController::update'
+  requirements:
+    _permission: 'access content'
+  methods: [POST]
+
+# ruleid: drupal-route-state-changing-without-csrf
+fixture.delete_no_csrf:
+  path: '/api/fixture/{id}'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\DeleteController::delete'
+  requirements:
+    _permission: 'administer fixture'
+  methods: [GET, DELETE]
+
+# ok: drupal-route-state-changing-without-csrf
+fixture.post_with_csrf_header:
+  path: '/api/fixture/save'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\SaveController::save'
+  requirements:
+    _permission: 'administer fixture'
+    _csrf_request_header_token: 'TRUE'
+  methods: [POST]
+
+# ok: drupal-route-state-changing-without-csrf
+fixture.post_with_csrf_token:
+  path: '/fixture/toggle/{id}'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\ToggleController::toggle'
+  requirements:
+    _permission: 'administer fixture'
+    _csrf_token: 'TRUE'
+  methods: [POST]
+
+# ok: drupal-route-state-changing-without-csrf
+fixture.post_token_auth:
+  path: '/api/fixture/webhook'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\WebhookController::receive'
+  requirements:
+    _permission: 'access content'
+  options:
+    _auth: ['key_auth']
+  methods: [POST]
+
+# ok: drupal-route-state-changing-without-csrf
+fixture.get_only:
+  path: '/api/fixture/list'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\ListController::list'
+  requirements:
+    _permission: 'access content'
+  methods: [GET]
+
+# ruleid: drupal-route-public-access-on-admin-path
+fixture.public_admin:
+  path: '/admin/fixture/report'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\ReportController::build'
+  requirements:
+    _access: 'TRUE'
+
+# ruleid: drupal-route-public-state-changing, drupal-route-state-changing-without-csrf
+fixture.public_post:
+  path: '/api/fixture/import'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\ImportController::import'
+  requirements:
+    _access: 'TRUE'
+  methods: [POST]
+
+# ok: drupal-route-public-access-on-admin-path, drupal-route-public-state-changing
+fixture.public_read:
+  path: '/fixture/about'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\AboutController::build'
+  requirements:
+    _access: 'TRUE'
+
+# ruleid: drupal-route-cookie-auth-state-changing-without-csrf
+fixture.post_cookie_auth:
+  path: '/api/fixture/cookie'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\CookieController::save'
+  requirements:
+    _permission: 'access content'
+  options:
+    _auth: ['cookie']
+  methods: [POST]
+
+# ruleid: drupal-route-cookie-auth-state-changing-without-csrf
+fixture.post_mixed_auth:
+  path: '/api/fixture/mixed'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\MixedController::save'
+  requirements:
+    _permission: 'access content'
+  options:
+    _auth:
+      - key_auth
+      - cookie
+  methods: [PATCH]
+
+# ok: drupal-route-cookie-auth-state-changing-without-csrf
+fixture.post_mixed_auth_csrf:
+  path: '/api/fixture/mixed-safe'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\MixedController::saveSafe'
+  requirements:
+    _permission: 'access content'
+    _csrf_request_header_token: 'TRUE'
+  options:
+    _auth: ['key_auth', 'cookie']
+  methods: [POST]
+
+# A state-changing method in lower case is the same method.
+# ruleid: drupal-route-state-changing-without-csrf
+fixture.post_lower_case:
+  path: '/fixture/lower'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\SaveController::save'
+  requirements:
+    _permission: 'access content'
+  methods: [post]
+
+# ruleid: drupal-route-public-state-changing
+fixture.public_lower_case:
+  path: '/fixture/public-lower'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\HookController::receive'
+  requirements:
+    _access: 'TRUE'
+    _csrf_token: 'TRUE'
+  methods: [delete]
+
+# A form route carries the form token.
+# ok: drupal-route-state-changing-without-csrf
+fixture.form_post:
+  path: '/fixture/form'
+  defaults:
+    _form: '\Drupal\fixture\Form\SettingsForm'
+  requirements:
+    _permission: 'access content'
+  methods: [GET, POST]
+
+# Access checks of core and contrib modules with their own key.
+# ok: drupal-route-without-access-check
+fixture.register_access:
+  path: '/fixture/register'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\RegisterController::page'
+  requirements:
+    _access_user_register: 'TRUE'
+
+# ok: drupal-route-without-access-check
+fixture.contrib_access:
+  path: '/fixture/group/{group}'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\GroupController::page'
+  requirements:
+    _group_permission: 'view group'
+
+# ruleid: drupal-route-without-access-check
+fixture.only_format:
+  path: '/fixture/format'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\FormatController::page'
+  requirements:
+    _format: 'json'
+
+# The scalar form of `methods` is the same as a list with one entry.
+# ruleid: drupal-route-state-changing-without-csrf
+fixture.post_scalar_method:
+  path: '/fixture/scalar'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\SaveController::save'
+  requirements:
+    _permission: 'access content'
+  methods: POST
+
+# ok: drupal-route-state-changing-without-csrf
+fixture.get_scalar_method:
+  path: '/fixture/scalar-get'
+  defaults:
+    _controller: '\Drupal\fixture\Controller\SaveController::view'
+  requirements:
+    _permission: 'access content'
+  methods: GET
+
+# A form route with cookie authentication still carries the form token.
+# ok: drupal-route-cookie-auth-state-changing-without-csrf
+fixture.form_cookie_auth:
+  path: '/fixture/form-cookie'
+  defaults:
+    _form: '\Drupal\fixture\Form\SettingsForm'
+  requirements:
+    _permission: 'access content'
+  options:
+    _auth: ['cookie']
+  methods: [GET, POST]

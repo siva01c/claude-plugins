@@ -6,7 +6,8 @@ description: >-
   no global install), with the registry packs p/php, p/owasp-top-ten and
   p/secrets plus custom Drupal rules (SQL injection in query()/db_query(), XSS
   through #markup and Markup::create(), superglobals, static \Drupal:: calls in
-  DI classes, debug leftovers, routes without access checks), read the JSON
+  DI classes, debug leftovers, routes without access checks or CSRF
+  protection), read the JSON
   output and triage every finding to true positive / false positive / needs
   context with its OWASP ASVS requirement. Use on "run semgrep", "SAST scan",
   "static security scan of custom code", before or during a Drupal security
@@ -47,7 +48,7 @@ exist; a scan of a missing path is an error, not an empty result.
 | `p/owasp-top-ten` | OWASP Top 10 rules across languages, incl. JavaScript in themes |
 | `p/secrets` | Hard-coded keys, tokens and passwords |
 | `rules/drupal.yml` | Custom Drupal PHP rules, below |
-| `rules/drupal-routing.yml` | Routes in `*.routing.yml` without an access requirement |
+| `rules/drupal-routing.yml` | Routes in `*.routing.yml`: no access requirement, state-changing methods without CSRF protection, `_access: 'TRUE'` where it does not belong |
 
 `rules/` is the directory next to this file. Pass the two rule files
 explicitly — the directory also holds the test fixtures, which are not rules.
@@ -60,15 +61,20 @@ registry packs were not run.
 
 | Rule id | Finds | ASVS | Severity |
 |---|---|---|---|
-| `drupal-sqli-concatenated-query` | `->query()` / `db_query()` with concatenated, interpolated or `sprintf()`-built SQL | V1.1.4 | ERROR |
-| `drupal-xss-markup-unescaped` | A variable in `#markup` without `t()`, `Xss::filter()` or `Html::escape()` | V1.1.1, V1.2.1 | WARNING |
-| `drupal-xss-markup-create` | `Markup::create()` with a variable that was not filtered | V1.1.1, V1.2.1 | WARNING |
-| `drupal-superglobal-access` | `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_FILES` | V2.1.1 | WARNING |
+| `drupal-sqli-concatenated-query` | `->query()` / `->queryRange()` / `db_query()` with SQL that concatenates or interpolates a variable or a call, or is built with `sprintf()` | V1.2.4 | ERROR |
+| `drupal-xss-markup-unescaped` | A variable in `#markup` without `t()`, `Xss::filter()` or `Html::escape()` | V1.2.1 | WARNING |
+| `drupal-xss-markup-create` | `Markup::create()` with a variable that was not filtered | V1.2.1 | WARNING |
+| `drupal-superglobal-access` | `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_FILES`, `$_SERVER` | V2.2.2 | WARNING |
 | `drupal-static-call-in-di-class` | `\Drupal::…()` in a class with a constructor or `create()` | — (design) | INFO |
-| `drupal-debug-output` | `var_dump`, `print_r`, `dpm`, `kint`, `dump`, `dd` … | V12.1.1, V12.1.2 | WARNING |
-| `drupal-route-without-access-check` | A route with no `_permission`, `_access`, `_custom_access`, `_entity_access`, `_role` or `_user_is_logged_in` | V8.1.3, V4.2.1 | WARNING |
+| `drupal-debug-output` | `var_dump`, `print_r`, `dpm`, `kint`, `dump`, `dd` … | V13.4.2 | WARNING |
+| `drupal-route-without-access-check` | A route with no access requirement (`_permission`, `_access`, `_role`, `_user_is_logged_in`, `_access_*`, `*_access`, `*_permission`) | V8.2.1 | WARNING |
+| `drupal-route-state-changing-without-csrf` | A route that lists POST, PUT, PATCH or DELETE without `_csrf_token` / `_csrf_request_header_token` (form routes and routes with `_auth` excluded) | V3.5.1 | WARNING |
+| `drupal-route-cookie-auth-state-changing-without-csrf` | The same, on a route whose `_auth` lists `cookie` (form routes excluded) | V3.5.1 | WARNING |
+| `drupal-route-public-access-on-admin-path` | `_access: 'TRUE'` on a path under `/admin` | V8.2.1 | ERROR |
+| `drupal-route-public-state-changing` | `_access: 'TRUE'` on a route with a state-changing method (audit) | V8.2.1 | WARNING |
 
-The ASVS IDs are the ones used in the `owasp-asvs` skill. Each rule also holds
+The routing rules only look at `*.routing.yml` files. The ASVS IDs are
+requirement IDs of ASVS 5.0.0, the same as in the `owasp-asvs` skill. Each rule also holds
 them in `metadata.asvs`, with a `metadata.triage` hint. The DI rule is a design
 finding (dependency inversion, see `quality-tools:solid`), not an ASVS
 requirement; it is reported because a hidden `\Drupal::currentUser()` or
@@ -139,7 +145,7 @@ Rules for triage:
    where it is set.
 2. Use the rule's `metadata.triage` hint; it lists the common false positives.
 3. Do not drop a finding because "it is only admin": admin input is still
-   input (V1.1.1), unless the value is filtered with `Xss::filterAdmin()` on
+   input (V1.2.1), unless the value is filtered with `Xss::filterAdmin()` on
    purpose.
 4. A false positive that recurs can be silenced in code with
    `// nosemgrep: <rule-id>` **and a reason on the same line**. Never silence
@@ -156,19 +162,23 @@ to the `owasp-asvs` checklist:
 
 | CWE | ASVS |
 |---|---|
-| CWE-89 SQL injection | V1.1.4 |
-| CWE-79 XSS | V1.1.1, V1.2.1 |
-| CWE-78 OS command injection | V1.1.5 |
-| CWE-95 / CWE-94 eval, code injection | V1.2.2 |
-| CWE-918 SSRF | V1.2.3 |
-| CWE-22 path traversal | V5.2.2 |
-| CWE-434 unrestricted upload | V5.1.2 |
-| CWE-352 CSRF | V3.3.1 |
-| CWE-798 / CWE-259 hard-coded secret | V6.3.1, V14.4.1 |
-| CWE-327 / CWE-328 weak crypto or hash | V14.1.1 |
-| CWE-330 weak randomness | V14.2.1 |
-| CWE-862 / CWE-285 missing authorization | V8.1.3 |
-| CWE-489 debug code | V12.1.1 |
+| CWE-89 SQL injection | V1.2.4 |
+| CWE-79 XSS | V1.2.1, V1.3.1 |
+| CWE-78 OS command injection | V1.2.5 |
+| CWE-95 / CWE-94 eval, code injection | V1.3.2 |
+| CWE-918 SSRF | V1.3.6 |
+| CWE-502 unsafe deserialization | V1.5.2 |
+| CWE-22 path traversal | V5.3.2 |
+| CWE-434 unrestricted upload | V5.2.2 |
+| CWE-352 CSRF | V3.5.1 |
+| CWE-601 open redirect | V3.7.2 |
+| CWE-798 / CWE-259 hard-coded secret | V13.3.1 |
+| CWE-327 / CWE-328 weak crypto or hash | V11.3.2, V11.4.1 |
+| CWE-330 weak randomness | V11.5.1 |
+| CWE-862 / CWE-285 missing authorization | V8.2.1, V8.2.2 |
+| CWE-295 certificate validation off | V12.3.2 |
+| CWE-209 error message with internals | V16.5.1 |
+| CWE-489 debug code | V13.4.2 |
 
 A CWE that is not in the table: name the CWE and pick the closest ASVS chapter
 from `owasp-asvs`, marked "(nearest)".
@@ -181,9 +191,9 @@ positives:
 ```markdown
 | Rule | Location | ASVS | Severity | Verdict | Reason |
 |---|---|---|---|---|---|
-| drupal-sqli-concatenated-query | web/modules/custom/foo/src/Repo.php:42 | V1.1.4 | ERROR | true positive | `$title` comes from the route parameter |
-| drupal-xss-markup-unescaped | web/modules/custom/foo/src/Controller/Bar.php:18 | V1.1.1 | WARNING | needs context | value built in `BarBuilder::build()`, not read |
-| drupal-debug-output | web/modules/custom/foo/foo.module:77 | V12.1.1 | WARNING | false positive | inside `if (getenv('FOO_DEBUG'))`, never set in production |
+| drupal-sqli-concatenated-query | web/modules/custom/foo/src/Repo.php:42 | V1.2.4 | ERROR | true positive | `$title` comes from the route parameter |
+| drupal-xss-markup-unescaped | web/modules/custom/foo/src/Controller/Bar.php:18 | V1.2.1 | WARNING | needs context | value built in `BarBuilder::build()`, not read |
+| drupal-debug-output | web/modules/custom/foo/foo.module:77 | V13.4.2 | WARNING | false positive | inside `if (getenv('FOO_DEBUG'))`, never set in production |
 ```
 
 Below the table: the configs that ran (and which did not, e.g. offline), the
@@ -208,3 +218,8 @@ docker run --rm -v "$PWD/rules:/rules:ro" semgrep/semgrep semgrep --test /rules
 
 A changed rule ships with a fixture line that proves it — one `ruleid:` for
 what it now finds and one `ok:` for what it must leave alone.
+
+The two rule files are the PHP and routing rules of
+[drupal-sast-rules](https://github.com/siva01c/drupal-sast-rules) (`rules/drupal-php.yml`
+is `rules/drupal.yml` here; only the file names in the header comments differ). Change a
+rule there first and copy it here: a fix made only here is lost with the next copy.

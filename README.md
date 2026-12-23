@@ -13,11 +13,12 @@ A curated collection of [Claude Code](https://claude.com/claude-code) plugins fo
 | [drupal-dev-tools](drupal-dev-tools/) | 4.2.0 | `/drupal-dev-tools:drupal` audit command, skills: module development, DTO design, security review |
 | [ddev-tools](ddev-tools/) | 1.0.0 | `drupal-ddev` agent, skill: DDEV operations for Drupal projects |
 | [git-tools](git-tools/) | 1.0.0 | Skill: git worktrees for parallel, conflict-free work |
-| [security-tools](security-tools/) | 1.1.1 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
+| [security-tools](security-tools/) | 1.2.0 | Skills: OWASP ASVS v5.0 checklist mapped to Drupal 11 APIs, Semgrep SAST with custom Drupal rules |
 | [docker-tools](docker-tools/) | 1.0.0 | Skills: Docker Compose for Drupal stacks, Docker Model Runner for local AI models |
 | [cicd-tools](cicd-tools/) | 1.1.0 | Skills: GitLab CI and GitHub Actions pipelines for Drupal projects |
 | [workflow-tools](workflow-tools/) | 1.1.0 | Skills: phased feature/deploy workflows and a tiny-fix path, rigor scaled to risk |
 | [quality-tools](quality-tools/) | 1.1.0 | Skills: SOLID and DRY design review rules, technical-debt audit; hook: phpstan on every edited custom PHP file |
+| [usage-tools](usage-tools/) | 1.0.0 | Hooks, skill and `/usage-tools:session-cost`: tokens and API-equivalent cost per agent and subagent |
 
 ### drupal-dev-tools
 
@@ -39,8 +40,8 @@ DDEV is a multiplatform local development environment (built on Docker), so it h
 
 ### security-tools
 
-- **`owasp-asvs`** — OWASP ASVS v5.0 verification checklist (V1–V14) with every requirement mapped to Drupal 11 APIs (`Xss::filter()`, Query Builder, Flood control, Key module…), critical security patterns in PHP, red-flags table, and recommended Drupal security modules.
-- **`semgrep`** — Semgrep as the deterministic SAST layer under a security review: runs through a local `semgrep` or `docker run semgrep/semgrep` (no global install) with `p/php`, `p/owasp-top-ten`, `p/secrets` and custom Drupal rules (SQL injection in `query()`/`db_query()`, XSS through `#markup` and `Markup::create()`, superglobals, `\Drupal::` in DI classes, debug leftovers, routes without access checks). Every custom rule maps to an ASVS requirement and has a `ruleid:`/`ok:` fixture for `semgrep --test`; every finding is reported with rule id, `file:line`, ASVS and a triage verdict.
+- **`owasp-asvs`** — OWASP ASVS v5.0 verification checklist: a selection of requirements from V1–V16, with their real ASVS 5.0.0 IDs and levels, each mapped to Drupal 11 APIs (`Xss::filter()`, Query Builder, Flood control, Key module…), critical security patterns in PHP, red-flags table, and recommended Drupal security modules.
+- **`semgrep`** — Semgrep as the deterministic SAST layer under a security review: runs through a local `semgrep` or `docker run semgrep/semgrep` (no global install) with `p/php`, `p/owasp-top-ten`, `p/secrets` and custom Drupal rules (SQL injection in `query()`/`db_query()`, XSS through `#markup` and `Markup::create()`, superglobals, `\Drupal::` in DI classes, debug leftovers, routes without access checks or CSRF protection). Every custom rule maps to an ASVS requirement and has a `ruleid:`/`ok:` fixture for `semgrep --test`; every finding is reported with rule id, `file:line`, ASVS and a triage verdict.
 
 ### docker-tools
 
@@ -105,6 +106,14 @@ from the project root. Every other edit ends at once with exit 0.
 
 **Requirements.** `python3` (3.8+) on the host.
 
+### usage-tools
+
+Not Drupal-specific: it works in any Claude Code project. Shows what a session cost, split into the main agent and every subagent, which a session total alone does not tell you.
+
+- **Hooks** (`SessionStart`, `Stop`, `SessionEnd`) read the session transcript and each subagent's transcript, price the tokens from `scripts/model-prices.json` and append one line per day, agent, model and speed to a local ledger (`ledger.jsonl`). A message is recorded once, even when a session is resumed or forked; a session that ended without `SessionEnd` is recorded by the next `SessionStart`.
+- **`session-cost` skill and `/usage-tools:session-cost`** — the cost of the current session per agent (`Cost (API-equivalent): 2.41 USD, 10.25M tokens — main 1.90 USD / 8.1M; subagent:Explore ×2 0.51 USD / 2.1M`) and totals per day and agent over the last N days.
+- Tokens are exact, the price is the API list price: on a subscription it is a yardstick for comparing sessions, not an invoice. A model missing from the price file is counted with cost 0 and reported; point `CLAUDE_USAGE_PRICES` at your own copy to change prices.
+
 ## Installation
 
 ### Step 1: Add the Marketplace
@@ -136,6 +145,7 @@ Install any plugin with `/plugin install <plugin-name>@<marketplace-name>`:
 /plugin install cicd-tools@dev-tools
 /plugin install workflow-tools@dev-tools
 /plugin install quality-tools@dev-tools
+/plugin install usage-tools@dev-tools
 ```
 
 ### Step 4: Verify Installation
