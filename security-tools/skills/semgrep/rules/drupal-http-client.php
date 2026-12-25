@@ -83,6 +83,25 @@ class UnguardedClient {
     return $this->httpClient->request('GET', $address);
   }
 
+  public function fromFormValues(array &$form, FormStateInterface $form_state) {
+    $values = $form_state->getValues();
+    $target = $values['feed'];
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
+  public function interpolatedHost(string $url) {
+    $address = "https://{$url}/v1/" . $this->resource;
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $address);
+  }
+
+  public function interpolatedPath(string $endpoint) {
+    $address = "https://api.example.com/v1/{$endpoint}";
+    // ok: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $address);
+  }
+
   public function literal() {
     // ok: drupal-http-client-without-url-guard
     return $this->httpClient->request('GET', 'https://api.example.com/v1/items');
