@@ -60,7 +60,9 @@ rules:
       - pattern: $THIS->configuration[$KEY]
       # User input: forms, the request object, superglobals.
       - patterns:
-          - pattern: $FORM_STATE->getValue(...)
+          - pattern-either:
+              - pattern: $FORM_STATE->getValue(...)
+              - pattern: $FORM_STATE->getValues()
           - metavariable-regex:
               metavariable: $FORM_STATE
               regex: '(?i).*form_?state$'
