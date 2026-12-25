@@ -39,6 +39,26 @@ class UnguardedClient {
     return $this->httpClient->post($endpoint, ['json' => []]);
   }
 
+  public function fromSettingsProvider() {
+    $target = $this->provider->getSettingValue('notification_address');
+    if (!$target) {
+      return NULL;
+    }
+    try {
+      // ruleid: drupal-http-client-without-url-guard
+      return $this->httpClient->request('POST', $target, ['json' => []]);
+    }
+    catch (\Exception $e) {
+      return NULL;
+    }
+  }
+
+  public function fromConfigurationGetter() {
+    $target = $this->getConfiguration()['address'] ?? '';
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
   public function fromPluginConfiguration() {
     $target = $this->configuration['url'] ?? '';
     // ruleid: drupal-http-client-without-url-guard
