@@ -101,6 +101,12 @@ rules:
           - metavariable-regex:
               metavariable: $BASE
               regex: '(?s)^([''"]https?://[^/''"$]+/|(self|static|[A-Z]\w*)::[A-Z][A-Z0-9_]*\b)'
+      # The same for one interpolated string: "https://api.example.com/v1/{$id}".
+      - patterns:
+          - pattern: $STRING
+          - metavariable-regex:
+              metavariable: $STRING
+              regex: '^"https?://[^/"$]+/([^"\\]|\\.)*"$'
       - pattern: (int) $X
       - pattern: intval(...)
     pattern-sinks:
