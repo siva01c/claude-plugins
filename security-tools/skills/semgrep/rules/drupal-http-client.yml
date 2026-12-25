@@ -70,6 +70,19 @@ rules:
       - pattern: $REQUEST->request->get(...)
       - pattern: $REQUEST->cookies->get(...)
       - pattern: $REQUEST->headers->get(...)
+      - pattern: $REQUEST->query->all(...)
+      - pattern: $REQUEST->request->all(...)
+      # The body and the other readers of the request itself. Only on an object named as a
+      # request: getContent() or get() on anything else is not user input.
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->getContent(...)
+              - pattern: $REQUEST->toArray()
+              - pattern: $REQUEST->getPayload()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: '(?i).*request(\(\))?$'
       - pattern: $_GET[...]
       - pattern: $_POST[...]
       - pattern: $_REQUEST[...]
