@@ -95,11 +95,12 @@ rules:
               regex: '^(assert|check|ensure|is|validate)(Safe|Allowed|Trusted|Public)'
           - focus-metavariable: $URL
       # The host is fixed by a literal or a class constant at the start of the string.
+      # A `$` in the host part means an interpolated variable: the host is not fixed then.
       - patterns:
           - pattern: $BASE . $REST
           - metavariable-regex:
               metavariable: $BASE
-              regex: '(?s)^([''"]https?://[^/''"]+/|(self|static|[A-Z]\w*)::[A-Z][A-Z0-9_]*\b)'
+              regex: '(?s)^([''"]https?://[^/''"$]+/|(self|static|[A-Z]\w*)::[A-Z][A-Z0-9_]*\b)'
       - pattern: (int) $X
       - pattern: intval(...)
     pattern-sinks:
