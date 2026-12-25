@@ -71,6 +71,55 @@ class UnguardedClient {
     return \Drupal::httpClient()->get($target);
   }
 
+  public function fromJsonBody(Request $request) {
+    $payload = json_decode($request->getContent(), TRUE);
+    $target = $payload['target'];
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
+  public function fromCurrentRequestBody() {
+    $target = $this->requestStack->getCurrentRequest()->getContent();
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
+  public function fromRequestGetter(Request $request) {
+    $target = $request->get('target');
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
+  public function fromAllQueryValues(Request $request) {
+    $values = $request->query->all();
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $values['target']);
+  }
+
+  public function fromAllBodyValues(Request $request) {
+    $values = $request->request->all();
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $values['target']);
+  }
+
+  public function fromRequestArray(Request $request) {
+    $values = $request->toArray();
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $values['target']);
+  }
+
+  public function fromRequestPayload(Request $request) {
+    $target = $request->getPayload()->get('target');
+    // ruleid: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
+  public function contentOfAnotherObject() {
+    $target = $this->template->getContent();
+    // ok: drupal-http-client-without-url-guard
+    return $this->httpClient->request('GET', $target);
+  }
+
   public function fromForm(array &$form, FormStateInterface $form_state) {
     $target = trim($form_state->getValue('feed'));
     // ruleid: drupal-http-client-without-url-guard
