@@ -7,7 +7,7 @@ description: >-
   p/secrets plus custom Drupal rules (SQL injection in query()/db_query(), XSS
   through #markup and Markup::create(), superglobals, static \Drupal:: calls in
   DI classes, debug leftovers, routes without access checks or CSRF
-  protection), read the JSON
+  protection, HTTP requests to an unchecked URL), read the JSON
   output and triage every finding to true positive / false positive / needs
   context with its OWASP ASVS requirement. Use on "run semgrep", "SAST scan",
   "static security scan of custom code", before or during a Drupal security
@@ -49,12 +49,13 @@ exist; a scan of a missing path is an error, not an empty result.
 | `p/secrets` | Hard-coded keys, tokens and passwords |
 | `rules/drupal.yml` | Custom Drupal PHP rules, below |
 | `rules/drupal-routing.yml` | Routes in `*.routing.yml`: no access requirement, state-changing methods without CSRF protection, `_access: 'TRUE'` where it does not belong |
+| `rules/drupal-http-client.yml` | Outgoing HTTP requests to a URL that no URL guard checked (SSRF) |
 
-`rules/` is the directory next to this file. Pass the two rule files
+`rules/` is the directory next to this file. Pass the three rule files
 explicitly — the directory also holds the test fixtures, which are not rules.
 
 The registry packs (`p/…`) are downloaded at scan time, so they need network
-access. Offline, run only the two local files and say in the report that the
+access. Offline, run only the three local files and say in the report that the
 registry packs were not run.
 
 ### Custom Drupal rules
@@ -72,6 +73,7 @@ registry packs were not run.
 | `drupal-route-cookie-auth-state-changing-without-csrf` | The same, on a route whose `_auth` lists `cookie` (form routes excluded) | V3.5.1 | WARNING |
 | `drupal-route-public-access-on-admin-path` | `_access: 'TRUE'` on a path under `/admin` | V8.2.1 | ERROR |
 | `drupal-route-public-state-changing` | `_access: 'TRUE'` on a route with a state-changing method (audit) | V8.2.1 | WARNING |
+| `drupal-http-client-without-url-guard` | `->request()`, `->get()`, `->post()` … of an HTTP client with a URL from configuration, the request, a form or a URL parameter, with no URL guard called on it first | V1.3.6 | WARNING |
 
 The routing rules only look at `*.routing.yml` files. The ASVS IDs are
 requirement IDs of ASVS 5.0.0, the same as in the `owasp-asvs` skill. Each rule also holds
@@ -79,6 +81,20 @@ them in `metadata.asvs`, with a `metadata.triage` hint. The DI rule is a design
 finding (dependency inversion, see `quality-tools:solid`), not an ASVS
 requirement; it is reported because a hidden `\Drupal::currentUser()` or
 `\Drupal::request()` is where access and input handling hide.
+
+### Leaving out routes and naming the project's URL guard
+
+- **Routes with another authentication** (JWT, OAuth, API key): declare the
+  provider in the route's `options: _auth:`. The CSRF rule skips such a route,
+  and the cookie variant still reports it when `cookie` is on the list too.
+- **The URL guard** is the service or class that validates a URL before a
+  request. Semgrep sees names, not types, so
+  `drupal-http-client-without-url-guard` recognises it by the name of the
+  property, variable, service id or class (`urlSafety`, `UrlGuard`,
+  `url_validator`, `UrlSafetyChecker` …), or by a check method such as
+  `assertSafe()` or `isAllowedEndpoint()`. The URL has to be its first argument.
+  When the project's guard has another name, copy the rule file into the project
+  and adapt the regex marked `PROJECT GUARD`.
 
 ## Running it
 
@@ -92,6 +108,7 @@ directory.
 semgrep scan --metrics=off --json --output semgrep.json \
   --config p/php --config p/owasp-top-ten --config p/secrets \
   --config "$RULES/drupal.yml" --config "$RULES/drupal-routing.yml" \
+  --config "$RULES/drupal-http-client.yml" \
   web/modules/custom web/themes/custom
 ```
 
@@ -103,6 +120,7 @@ docker run --rm \
   semgrep/semgrep semgrep scan --metrics=off --json --output semgrep.json \
   --config p/php --config p/owasp-top-ten --config p/secrets \
   --config /rules/drupal.yml --config /rules/drupal-routing.yml \
+  --config /rules/drupal-http-client.yml \
   web/modules/custom web/themes/custom
 ```
 
@@ -209,6 +227,7 @@ reported) and `// ok: <id>` (the next line must not):
 |---|---|
 | `rules/drupal.yml` | `rules/drupal.php` |
 | `rules/drupal-routing.yml` | `rules/drupal-routing.test.yaml` |
+| `rules/drupal-http-client.yml` | `rules/drupal-http-client.php` |
 
 ```bash
 semgrep --test rules/
@@ -219,7 +238,9 @@ docker run --rm -v "$PWD/rules:/rules:ro" semgrep/semgrep semgrep --test /rules
 A changed rule ships with a fixture line that proves it — one `ruleid:` for
 what it now finds and one `ok:` for what it must leave alone.
 
-The two rule files are the PHP and routing rules of
+`rules/drupal.yml` and `rules/drupal-routing.yml` are the PHP and routing rules of
 [drupal-sast-rules](https://github.com/siva01c/drupal-sast-rules) (`rules/drupal-php.yml`
 is `rules/drupal.yml` here; only the file names in the header comments differ). Change a
 rule there first and copy it here: a fix made only here is lost with the next copy.
+`rules/drupal-http-client.yml` is not a copy: it is maintained here, in a file of its own,
+so that copying the other two does not touch it.

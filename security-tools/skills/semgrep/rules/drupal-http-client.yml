@@ -1,0 +1,144 @@
+# Custom Semgrep rule for outgoing HTTP requests in Drupal 10/11 custom code (PHP).
+#
+# A taint rule: a URL that comes from configuration, the request, a form or a URL parameter
+# of the method must pass a URL guard before the HTTP client gets it. The guard is recognised
+# by name; the regex to adapt to a project is marked `PROJECT GUARD` below.
+# `metadata.asvs` holds requirement IDs of OWASP ASVS 5.0.0.
+#
+# Tests: rules/drupal-http-client.php holds `ruleid:` / `ok:` fixtures.
+#   semgrep --test rules/
+
+rules:
+  - id: drupal-http-client-without-url-guard
+    languages: [php]
+    mode: taint
+    options:
+      # $map[$tainted_key] reads a value from the map, not the key: do not carry taint through an index.
+      taint_assume_safe_indexes: true
+    severity: WARNING
+    message: >-
+      An HTTP request goes to a URL from configuration, user input or a method parameter that
+      no URL guard checked. Such a request can reach internal services or cloud metadata
+      addresses (server-side request forgery). Check the scheme, the host and the resolved
+      address before the request, and do not follow redirects to unchecked addresses.
+    metadata:
+      category: security
+      asvs: ["V1.3.6"]
+      cwe: ["CWE-918: Server-Side Request Forgery (SSRF)"]
+      owasp: ["A10:2021 - Server-Side Request Forgery"]
+      confidence: MEDIUM
+      triage: >-
+        True positive when a user, or an editor who is not a trusted administrator, can set
+        the URL. Lower risk when only an administrator sets it, but the request still runs
+        from inside the network. False positive when the caller checks the URL before it
+        passes it in, or when the guard has a name the rule does not know (adapt the regex
+        marked PROJECT GUARD). Only the call of the guard is seen, not whether its result is
+        used: read the code after it. Not reported: a URL concatenated inside the call
+        itself, a URL kept in an object property, and input followed across methods.
+      references:
+        - https://owasp.org/www-community/attacks/Server-Side_Request_Forgery
+    pattern-sources:
+      # A parameter named like a URL: the method does not know where the value came from.
+      - patterns:
+          - pattern: |
+              function $F(..., $PARAM, ...) { ... }
+          - metavariable-regex:
+              metavariable: $PARAM
+              regex: '^\$(url|uri|endpoint|webhook|\w*(Url|URL|Uri|URI|Endpoint|Webhook|_url|_uri|_endpoint|_webhook))$'
+          - focus-metavariable: $PARAM
+      # Configuration: config objects, settings providers, plugin configuration.
+      - patterns:
+          - pattern: $CONFIG->get(...)
+          - metavariable-regex:
+              metavariable: $CONFIG
+              regex: '(?is).*(config|settings).*'
+      - patterns:
+          - pattern: $OBJECT->$GETTER(...)
+          - metavariable-regex:
+              metavariable: $GETTER
+              regex: '^get(Setting|SettingValue|Configuration)$'
+      - pattern: $THIS->configuration[$KEY]
+      # User input: forms, the request object, superglobals.
+      - patterns:
+          - pattern-either:
+              - pattern: $FORM_STATE->getValue(...)
+              - pattern: $FORM_STATE->getValues()
+          - metavariable-regex:
+              metavariable: $FORM_STATE
+              regex: '(?i).*form_?state$'
+      - pattern: $REQUEST->query->get(...)
+      - pattern: $REQUEST->request->get(...)
+      - pattern: $REQUEST->cookies->get(...)
+      - pattern: $REQUEST->headers->get(...)
+      - pattern: $REQUEST->query->all(...)
+      - pattern: $REQUEST->request->all(...)
+      # The body and the other readers of the request itself. Only on an object named as a
+      # request: getContent() or get() on anything else is not user input.
+      - patterns:
+          - pattern-either:
+              - pattern: $REQUEST->get(...)
+              - pattern: $REQUEST->getContent(...)
+              - pattern: $REQUEST->toArray()
+              - pattern: $REQUEST->getPayload()
+          - metavariable-regex:
+              metavariable: $REQUEST
+              regex: '(?i).*request(\(\))?$'
+      - pattern: $_GET[...]
+      - pattern: $_POST[...]
+      - pattern: $_REQUEST[...]
+      - pattern: $_COOKIE[...]
+    pattern-sanitizers:
+      # PROJECT GUARD: the service (property, variable, service id) or class that checks URLs.
+      # Any call on it that gets the URL first counts, and the variable is clean from there on.
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: $GUARD->$CHECK($URL, ...)
+              - pattern: $GUARD::$CHECK($URL, ...)
+          - metavariable-regex:
+              metavariable: $GUARD
+              regex: '(?is).*url_?(safety|guard|validator|checker).*'
+          - focus-metavariable: $URL
+      # A check named as one on any object: assertSafe(), isAllowedEndpoint(), checkPublicUrl().
+      - by-side-effect: true
+        patterns:
+          - pattern: $OBJECT->$CHECK($URL, ...)
+          - metavariable-regex:
+              metavariable: $CHECK
+              regex: '^(assert|check|ensure|is|validate)(Safe|Allowed|Trusted|Public)'
+          - focus-metavariable: $URL
+      # The host is fixed by a literal or a class constant at the start of the string.
+      # A `$` in the host part means an interpolated variable: the host is not fixed then.
+      - patterns:
+          - pattern: $BASE . $REST
+          - metavariable-regex:
+              metavariable: $BASE
+              regex: '(?s)^([''"]https?://[^/''"$]+/|(self|static|[A-Z]\w*)::[A-Z][A-Z0-9_]*\b)'
+      # The same for one interpolated string: "https://api.example.com/v1/{$id}".
+      - patterns:
+          - pattern: $STRING
+          - metavariable-regex:
+              metavariable: $STRING
+              regex: '^"https?://[^/"$]+/([^"\\]|\\.)*"$'
+      - pattern: (int) $X
+      - pattern: intval(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $CLIENT->request($METHOD, $URL, ...)
+              - pattern: $CLIENT->requestAsync($METHOD, $URL, ...)
+              - pattern: $CLIENT->get($URL, ...)
+              - pattern: $CLIENT->post($URL, ...)
+              - pattern: $CLIENT->put($URL, ...)
+              - pattern: $CLIENT->patch($URL, ...)
+              - pattern: $CLIENT->delete($URL, ...)
+              - pattern: $CLIENT->head($URL, ...)
+          - metavariable-regex:
+              metavariable: $CLIENT
+              regex: '(?is).*(http_?client|guzzle|\$client$|->client$).*'
+          # A plain value (variable, array item, getter), not a string put together in the call:
+          # a path appended to a configured service address would be reported on every line.
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '^\$\w+(->\w+(\([^()]*\))?|\[[^\]]*\])*$'
+          - focus-metavariable: $URL
